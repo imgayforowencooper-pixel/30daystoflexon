@@ -5120,6 +5120,424 @@ async def globalrep(ctx, member: discord.Member = None):
 
 
 # --------------------------------------------------------
+# 🏆 SERVER AWARDS SHOW
+# --------------------------------------------------------
+@bot.command(name="awards", help="AI-generated server awards show based on real activity stats.")
+async def awards_show(ctx):
+    guild = ctx.guild
+    gid = str(guild.id)
+
+    counts = message_counts.get(gid, {})
+    top_chatter_id = max(counts, key=counts.get, default=None) if counts else None
+
+    vc_totals = defaultdict(float)
+    for pair_key, seconds in voice_time_together.get(gid, {}).items():
+        a, b = pair_key.split("-")
+        vc_totals[a] += seconds
+        vc_totals[b] += seconds
+    top_vc_id = max(vc_totals, key=vc_totals.get, default=None) if vc_totals else None
+
+    guild_marriage_stats = get_guild_marriage_stats(guild.id)
+    marriage_candidates = {uid: c for uid, c in guild_marriage_stats.items() if guild.get_member(int(uid))}
+    most_married_id = max(marriage_candidates, key=marriage_candidates.get, default=None) if marriage_candidates else None
+
+    rep_candidates = {uid: r for uid, r in reputation.items() if guild.get_member(int(uid))}
+    top_rep_id = max(rep_candidates, key=rep_candidates.get, default=None) if rep_candidates else None
+
+    categories = []
+    if top_chatter_id:
+        m = guild.get_member(int(top_chatter_id))
+        if m: categories.append(("💬 Chattiest", m, f"{counts[top_chatter_id]} messages this week"))
+    if top_vc_id:
+        m = guild.get_member(int(top_vc_id))
+        if m: categories.append(("🎧 Voice Chat MVP", m, f"{round(vc_totals[top_vc_id]/60)} minutes in VC"))
+    if most_married_id:
+        m = guild.get_member(int(most_married_id))
+        if m: categories.append(("💍 Serial Romantic", m, f"married {marriage_candidates[most_married_id]} times"))
+    if top_rep_id:
+        m = guild.get_member(int(top_rep_id))
+        if m: categories.append(("⭐ Most Respected", m, f"{rep_candidates[top_rep_id]} reputation points"))
+
+    if not categories:
+        return await ctx.send("📭 Not enough server activity yet to hand out awards.")
+
+    async with ctx.typing():
+        embed = discord.Embed(title=f"🏆 The {guild.name} Awards", color=discord.Color.gold())
+        for title, member, stat in categories:
+            prompt = f"Write one short, funny award citation sentence (max 20 words) for winning '{title}' with this stat: {stat}. Output only the sentence."
+            try:
+                blurb = await asyncio.to_thread(get_groq_text, prompt)
+            except Exception:
+                blurb = stat
+            embed.add_field(name=f"{title}: {member.display_name}", value=truncate_text(blurb.strip(), 200), inline=False)
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 🎭 IMPERSONATOR
+# --------------------------------------------------------
+active_impersonations = {}  # { channel_id: {"target_id": int, "guessed": bool} } -- in-memory, doesn't need to survive a restart
+
+@bot.command(name="impersonate", help="AI mimics a random active member's writing style -- guess who it is!")
+async def impersonate_game(ctx):
+    async with ctx.typing():
+        history = [m async for m in ctx.channel.history(limit=300) if not m.author.bot and m.content.strip()]
+        by_author = defaultdict(list)
+        for m in history:
+            by_author[m.author.id].append(m.content)
+        candidates = {uid: msgs for uid, msgs in by_author.items() if len(msgs) >= 5}
+        if not candidates:
+            return await ctx.send("📭 Not enough recent chat history here to impersonate anyone yet.")
+
+        target_id = random.choice(list(candidates.keys()))
+        target_member = ctx.guild.get_member(target_id)
+        if not target_member:
+            return await ctx.send("📭 Couldn't find a valid target, try again.")
+
+        samples = " | ".join(candidates[target_id][-15:])[:800]
+        prompt = (
+            f"Here are some real messages from a Discord user:\n{samples}\n\n"
+            "Write ONE new message in the exact same writing style, tone, vocabulary, and typing quirks "
+            "(capitalization, punctuation habits, slang, emoji use) as this person, about a plausible "
+            "everyday topic. Output only the message, nothing else, no quotes."
+        )
+        try:
+            fake_message = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Impersonate error: {e}")
+            return await ctx.send("❌ Couldn't generate an impersonation right now.")
+
+    embed = discord.Embed(
+        title="🎭 Who said this?",
+        description=f"*{truncate_text(fake_message.strip(), 500)}*\n\nGuess who's being impersonated! Reply with `?guessimpersonate @user`",
+        color=discord.Color.purple()
+    )
+    await ctx.send(embed=embed)
+    active_impersonations[ctx.channel.id] = {"target_id": target_id, "guessed": False}
+
+@bot.command(name="guessimpersonate", usage="@user", help="Guess who the bot was impersonating in the most recent ?impersonate round.")
+async def guess_impersonate(ctx, member: discord.Member):
+    game = active_impersonations.get(ctx.channel.id)
+    if not game or game.get("guessed"):
+        return await ctx.send("📭 No active impersonation round in this channel. Start one with `?impersonate`.")
+
+    if member.id == game["target_id"]:
+        game["guessed"] = True
+        await ctx.send(f"🎉 Correct! {ctx.author.mention} guessed it was **{member.display_name}**!")
+    else:
+        await ctx.send(f"❌ Nope, not {member.display_name}. Try again!")
+
+# --------------------------------------------------------
+# 🔮 SERVER HOROSCOPE
+# --------------------------------------------------------
+ZODIAC_SIGNS = ["Aries", "Taurus", "Gemini", "Cancer", "Leo", "Virgo", "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces"]
+horoscope_cache = {}  # { (guild_id, sign, date_str): text } -- so re-running the same day gives a consistent answer without re-calling the AI
+
+@bot.command(name="horoscope", usage="[sign]", help="Daily AI horoscope themed around this server. Pick a zodiac sign, or get a random one.")
+async def horoscope(ctx, *, sign: str = None):
+    if sign:
+        sign = sign.strip().title()
+        if sign not in ZODIAC_SIGNS:
+            return await ctx.send(f"❌ Not a real zodiac sign. Pick from: {', '.join(ZODIAC_SIGNS)}")
+    else:
+        sign = random.choice(ZODIAC_SIGNS)
+
+    today_str = datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
+    cache_key = (ctx.guild.id, sign, today_str)
+
+    if cache_key in horoscope_cache:
+        text = horoscope_cache[cache_key]
+    else:
+        prompt = (
+            f"Write a short, funny daily horoscope (2-3 sentences) for {sign}, but themed around being a "
+            f"member of a Discord server -- reference things like getting roasted, voice chat drama, "
+            f"leaderboard rankings, or server gossip instead of normal horoscope topics like love/career. "
+            "Output only the horoscope, nothing else."
+        )
+        async with ctx.typing():
+            try:
+                text = (await asyncio.to_thread(get_groq_text, prompt)).strip()
+                horoscope_cache[cache_key] = text
+            except Exception as e:
+                print(f"🚨 Horoscope error: {e}")
+                return await ctx.send("❌ Couldn't read the stars right now, try again in a bit.")
+
+    embed = discord.Embed(title=f"🔮 {sign} -- Today's Server Horoscope", description=text, color=discord.Color.purple())
+    await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 🃏 AI TAROT READING
+# --------------------------------------------------------
+TAROT_CARDS = [
+    "The Fool", "The Magician", "The High Priestess", "The Empress", "The Emperor",
+    "The Hierophant", "The Lovers", "The Chariot", "Strength", "The Hermit",
+    "Wheel of Fortune", "Justice", "The Hanged Man", "Death", "Temperance",
+    "The Devil", "The Tower", "The Star", "The Moon", "The Sun", "Judgement", "The World"
+]
+
+@bot.command(name="tarot", help="AI tarot reading, woven around your real server stats.")
+async def tarot_reading(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    gid, uid = str(ctx.guild.id), str(member.id)
+
+    cards = random.sample(TAROT_CARDS, 3)
+    badges = get_earned_badges(member, ctx.guild)
+    msg_count = message_counts.get(gid, {}).get(uid, 0)
+    is_married = uid in get_guild_marriages(ctx.guild.id)
+
+    context = (
+        f"Cards drawn: {', '.join(cards)}\n"
+        f"Messages this week: {msg_count}\n"
+        f"Badges: {', '.join(b[1] for b in badges) if badges else 'none'}\n"
+        f"Married: {'yes' if is_married else 'no'}\n"
+    )
+    prompt = (
+        f"Write a short, witty tarot reading (4-5 sentences) for a Discord user, using these three drawn "
+        f"cards: {', '.join(cards)}. Weave in this real context about them naturally:\n{context}\n"
+        "Make it feel like a real (but playful) tarot reading, mixing mystical tarot meaning with their "
+        "actual server activity. Output only the reading, nothing else."
+    )
+    async with ctx.typing():
+        try:
+            reading = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Tarot error: {e}")
+            return await ctx.send("❌ The cards are unclear right now, try again in a bit.")
+
+    embed = discord.Embed(
+        title=f"🃏 {member.display_name}'s Tarot Reading",
+        description=f"**Cards:** {', '.join(cards)}\n\n{truncate_text(reading.strip(), 1500)}",
+        color=discord.Color.dark_purple()
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 🔥 ROAST BATTLE
+# --------------------------------------------------------
+@bot.command(name="roastbattle", usage="@user1 @user2", help="AI roasts two people head-to-head based on their real activity, then declares a winner.")
+async def roast_battle(ctx, user1: discord.Member, user2: discord.Member):
+    if user1.id == user2.id:
+        return await ctx.send("❌ Need two different people to battle.")
+
+    async with ctx.typing():
+        context1 = _birthday_context(user1, ctx.guild)
+        context2 = _birthday_context(user2, ctx.guild)
+        prompt = (
+            f"Write a short, funny PG-13 roast battle between two Discord users. Give {user1.display_name} "
+            f"one roast line based on:\n{context1}\nThen give {user2.display_name} one roast line based on:\n{context2}\n"
+            f"Then declare a winner (whoever's roast material is funnier/more savage) with one closing sentence. "
+            "Format as:\nROAST1: <line>\nROAST2: <line>\nWINNER: <name>\nVERDICT: <sentence>\n"
+            "Keep it playful, not genuinely mean."
+        )
+        try:
+            result = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Roast battle error: {e}")
+            return await ctx.send("❌ Couldn't start the battle right now.")
+
+    embed = discord.Embed(
+        title=f"🔥 Roast Battle: {user1.display_name} vs {user2.display_name}",
+        description=truncate_text(result.strip(), 1500),
+        color=discord.Color.red()
+    )
+    await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 🎲 REACTION ROULETTE
+# --------------------------------------------------------
+async def _revert_nick_later(member, old_nick, delay):
+    await asyncio.sleep(delay)
+    try:
+        await member.edit(nick=old_nick)
+    except Exception:
+        pass
+
+async def roulette_outcome_timeout(ctx, member):
+    seconds = random.choice([10, 30, 60])
+    try:
+        await member.timeout(discord.utils.utcnow() + timedelta(seconds=seconds), reason="?roulette")
+        return f"🔇 You got hit with a {seconds}-second timeout!"
+    except discord.Forbidden:
+        return "🎲 Rolled a timeout, but I don't have permission to apply it. Lucky you!"
+
+async def roulette_outcome_nickname(ctx, member):
+    silly_names = ["Clown 🤡", "Chaos Goblin", "Certified Menace", "Professional Loser", "Gremlin"]
+    new_nick = random.choice(silly_names)
+    old_nick = member.display_name
+    try:
+        await member.edit(nick=new_nick[:32])
+        bot.loop.create_task(_revert_nick_later(member, old_nick, 300))
+        return f"📛 Your nickname is now **{new_nick}** for 5 minutes!"
+    except discord.Forbidden:
+        return "🎲 Rolled a nickname change, but I can't edit your nickname. Lucky you!"
+
+async def roulette_outcome_role(ctx, member):
+    role = await assign_temp_role(ctx.guild, member, "🎨 Roulette Color", 3600, color=discord.Color.random(), reason="?roulette")
+    if role:
+        return "🎨 You won a random colored role for 1 hour!"
+    return "🎲 Rolled a color role, but couldn't create it. Lucky you!"
+
+async def roulette_outcome_nothing(ctx, member):
+    return "😌 Nothing happens. You dodged it!"
+
+ROULETTE_OUTCOMES = [roulette_outcome_timeout, roulette_outcome_nickname, roulette_outcome_role, roulette_outcome_nothing, roulette_outcome_nothing]
+
+@bot.command(name="roulette", help="Spin for a random (harmless) consequence -- opt-in chaos.")
+async def roulette(ctx):
+    outcome_fn = random.choice(ROULETTE_OUTCOMES)
+    async with ctx.typing():
+        result = await outcome_fn(ctx, ctx.author)
+    await ctx.send(f"🎲 {ctx.author.mention} spun the wheel...\n{result}")
+
+# --------------------------------------------------------
+# 💘 FAKE DATING SHOW
+# --------------------------------------------------------
+@bot.command(name="datingshow", help="AI picks 3 random unmarried members and generates a silly 'who would you pick' scenario.")
+async def dating_show(ctx):
+    guild_marriages = get_guild_marriages(ctx.guild.id)
+    eligible = [m for m in ctx.guild.members if not m.bot and str(m.id) not in guild_marriages]
+    if len(eligible) < 3:
+        return await ctx.send("📭 Not enough unmarried members here for a dating show yet.")
+
+    contestants = random.sample(eligible, 3)
+    context = "\n".join(f"- {m.display_name}: {_birthday_context(m, ctx.guild)}" for m in contestants)
+    prompt = (
+        f"Write a short, funny 'reality dating show' scenario (4-6 sentences) introducing these three "
+        f"Discord members as contestants, based on real context about them:\n{context}\n"
+        "Make it playful and over-the-top like a dating show narrator introduction. Output only the scenario."
+    )
+    async with ctx.typing():
+        try:
+            scenario = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Dating show error: {e}")
+            return await ctx.send("❌ Couldn't cast the show right now, try again in a bit.")
+
+    embed = discord.Embed(
+        title="💘 Tonight On... The Dating Show",
+        description=truncate_text(scenario.strip(), 1500),
+        color=discord.Color.magenta()
+    )
+    embed.add_field(name="Contestants", value=", ".join(m.mention for m in contestants), inline=False)
+    await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 🖼️ CURSED COMBO GENERATOR
+# --------------------------------------------------------
+CURSED_SCENARIOS = [
+    "running a lemonade stand during a zombie apocalypse",
+    "being trapped in an elevator for 8 hours",
+    "co-hosting a cooking show that only makes cereal",
+    "starting a band that only plays kazoo covers",
+    "opening a haunted laundromat",
+    "being forced to compete on a reality TV show about competitive napping",
+    "running for mayor of a town that doesn't exist",
+    "being the two finalists in a hot dog eating contest neither of them wanted to enter",
+]
+
+@bot.command(name="cursedcombo", usage="[@user1] [@user2]", help="Mashes two random (or mentioned) members + a random scenario into an absurd AI short story.")
+async def cursed_combo(ctx, user1: discord.Member = None, user2: discord.Member = None):
+    members_pool = [m for m in ctx.guild.members if not m.bot]
+    if len(members_pool) < 2:
+        return await ctx.send("📭 Not enough members here for a cursed combo.")
+
+    if not user1 or not user2:
+        picks = random.sample(members_pool, 2)
+        user1 = user1 or picks[0]
+        user2 = user2 or (picks[1] if picks[0].id != user1.id else picks[0])
+        if user1.id == user2.id:
+            user2 = next(m for m in members_pool if m.id != user1.id)
+
+    scenario = random.choice(CURSED_SCENARIOS)
+    prompt = (
+        f"Write a short, absurd, funny story (4-6 sentences) starring two Discord users named "
+        f"{user1.display_name} and {user2.display_name}, who find themselves {scenario}. "
+        "Make it chaotic and ridiculous. Output only the story."
+    )
+    async with ctx.typing():
+        try:
+            story = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"🚨 Cursed combo error: {e}")
+            return await ctx.send("❌ Couldn't generate a cursed combo right now.")
+
+    embed = discord.Embed(
+        title=f"🖼️ Cursed Combo: {user1.display_name} + {user2.display_name}",
+        description=f"*{scenario}*\n\n{truncate_text(story.strip(), 1500)}",
+        color=discord.Color.dark_orange()
+    )
+    await ctx.send(embed=embed)
+
+# --------------------------------------------------------
+# 📸 CAPTION BATTLE
+# --------------------------------------------------------
+active_caption_battles = {}  # { channel_id: {"captions": {user_id: text}} } -- in-memory, doesn't need to survive a restart
+CAPTION_BATTLE_IMAGE_PROMPTS = [
+    "a raccoon wearing a business suit giving a presentation, digital art",
+    "a cat astronaut floating in space holding a slice of pizza, digital art",
+    "a confused looking golden retriever wearing a crown sitting on a throne, digital art",
+    "a penguin DJ at a nightclub, neon lights, digital art",
+    "a dinosaur riding a skateboard through a shopping mall, digital art",
+]
+
+@bot.command(name="captionbattle", help="Bot posts a random weird image -- submit a caption with ?submitcaption <text>, then chat votes on the winner.")
+async def caption_battle(ctx):
+    if ctx.channel.id in active_caption_battles:
+        return await ctx.send("❌ There's already an active caption battle in this channel. Finish it first.")
+
+    prompt = random.choice(CAPTION_BATTLE_IMAGE_PROMPTS)
+    async with ctx.typing():
+        image_bytes = await generate_pollinations_image(prompt)
+
+    if not image_bytes:
+        return await ctx.send("❌ Couldn't generate an image right now, try again in a bit.")
+
+    file = discord.File(io.BytesIO(image_bytes), filename="battle.png")
+    embed = discord.Embed(
+        title="📸 Caption Battle!",
+        description="Submit your caption with `?submitcaption <your caption>`. Voting starts in 60 seconds!",
+        color=discord.Color.blue()
+    )
+    embed.set_image(url="attachment://battle.png")
+    await ctx.send(embed=embed, file=file)
+
+    active_caption_battles[ctx.channel.id] = {"captions": {}}
+
+    await asyncio.sleep(60)
+
+    battle = active_caption_battles.get(ctx.channel.id)
+    if not battle or len(battle["captions"]) < 2:
+        active_caption_battles.pop(ctx.channel.id, None)
+        return await ctx.send("📭 Not enough captions submitted (need at least 2) -- caption battle cancelled.")
+
+    entries = list(battle["captions"].items())[:10]  # cap to keep the poll reasonable (10 number emojis available)
+    description = "\n".join(f"{NUMBER_EMOJIS[i]} <@{uid}>: {cap}" for i, (uid, cap) in enumerate(entries))
+    vote_embed = discord.Embed(title="🗳️ Vote for the best caption!", description=description, color=discord.Color.green())
+    vote_msg = await ctx.send(embed=vote_embed)
+    for i in range(len(entries)):
+        try:
+            await vote_msg.add_reaction(NUMBER_EMOJIS[i])
+        except Exception:
+            break
+
+    active_caption_battles.pop(ctx.channel.id, None)
+
+@bot.command(name="submitcaption", usage="<caption>", help="Submit your caption for the active ?captionbattle in this channel.")
+async def submit_caption(ctx, *, caption: str):
+    battle = active_caption_battles.get(ctx.channel.id)
+    if not battle:
+        return await ctx.send("❌ No active caption battle in this channel. Start one with `?captionbattle`.")
+
+    battle["captions"][ctx.author.id] = truncate_text(caption, 150)
+    try:
+        await ctx.message.add_reaction("✅")
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------
 # ⚖️ AI MEDIATOR
 # --------------------------------------------------------
 @bot.command(name="mediate", usage="@user1 @user2", help="AI reads the recent back-and-forth between two people and gives a neutral summary + lighthearted verdict.")
@@ -5532,6 +5950,7 @@ class HelpView(ui.View):
             self.get_reminders_page,
             self.get_private_channels_page,
             self.get_new_features_page,
+            self.get_games_page,
         ]
         mod_pages = [
             self.get_moderation_page,
@@ -5702,6 +6121,20 @@ class HelpView(ui.View):
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
+        return embed
+
+    def get_games_page(self, embed):
+        embed.title = "🎉 Fun & Games"
+        embed.description = "Pure entertainment commands."
+        embed.add_field(name="`?awards`", value="AI-generated server awards show based on real activity stats (chattiest, VC MVP, most married, etc).", inline=False)
+        embed.add_field(name="`?impersonate` / `?guessimpersonate @user`", value="AI mimics a random active member's writing style -- guess who it is!", inline=False)
+        embed.add_field(name="`?horoscope [sign]`", value="Daily AI horoscope themed around this server.", inline=False)
+        embed.add_field(name="`?tarot [user]`", value="AI tarot reading woven around your real server stats.", inline=False)
+        embed.add_field(name="`?roastbattle @user1 @user2`", value="AI roasts two people head-to-head and declares a winner.", inline=False)
+        embed.add_field(name="`?roulette`", value="Spin for a random harmless consequence -- timeout, silly nickname, color role, or nothing.", inline=False)
+        embed.add_field(name="`?datingshow`", value="AI picks 3 random unmarried members and generates a silly 'who would you pick' scenario.", inline=False)
+        embed.add_field(name="`?cursedcombo [user1] [user2]`", value="Mashes two members + a random scenario into an absurd AI short story.", inline=False)
+        embed.add_field(name="`?captionbattle` / `?submitcaption <text>`", value="Bot posts a weird AI image -- submit captions, then chat votes on the winner.", inline=False)
         return embed
 
     def get_owner_page(self, embed):
