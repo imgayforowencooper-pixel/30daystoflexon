@@ -345,9 +345,27 @@ reminders_data = load_data(REMINDERS_FILE)
 member_history = load_data(MEMBER_HISTORY_FILE)
 birthdays = load_data(BIRTHDAYS_FILE)
 server_config = load_data(SERVER_CONFIG_FILE, default={})
+# BUG FIX: marriages/marriage_stats/friends used to be flat { user_id: ... }
+# dicts with no server dimension at all -- so ?marriages, ?couple, ?friendslist
+# etc showed data combined across every server the bot is in. Now nested as
+# { guild_id: { user_id: ... } } so each server's relationships are independent.
+# NOTE: this is a breaking format change -- any marriages/friends recorded
+# before this update lived in the old flat format with no guild attached, so
+# they can't be automatically attributed to a specific server and won't carry
+# forward. Existing users will need to ?marry / ?friend again post-update.
 marriages = load_data(MARRIAGES_FILE, default={})
 marriage_stats = load_data(MARRIAGE_STATS_FILE, default={})
 friends = load_data(FRIENDS_FILE, default={})
+
+def get_guild_marriages(guild_id) -> dict:
+    return marriages.setdefault(str(guild_id), {})
+
+def get_guild_marriage_stats(guild_id) -> dict:
+    return marriage_stats.setdefault(str(guild_id), {})
+
+def get_guild_friends(guild_id) -> dict:
+    return friends.setdefault(str(guild_id), {})
+
 hall_of_fame_posted = load_data(HALL_OF_FAME_POSTED_FILE, default=[])
 if hall_of_fame_posted is None:
     hall_of_fame_posted = []
@@ -1714,8 +1732,8 @@ async def post_auto_eulogy(member: discord.Member, guild: discord.Guild, channel
     badges = get_earned_badges(member, guild)
     record = member_history.get(gid, {}).get(uid, {})
     join_count = record.get("join_count", 1)
-    was_married = uid in marriages
-    times_married = marriage_stats.get(uid, 0)
+    was_married = uid in get_guild_marriages(guild.id)
+    times_married = get_guild_marriage_stats(guild.id).get(uid, 0)
 
     tenure_note = "unknown"
     first_joined = record.get("first_joined")
@@ -1993,9 +2011,13 @@ async def on_message(message):
     content = message.content
     content_lower = content.lower()
 
-    user_id = str(message.author.id)
-    if user_id in afk_users:
-        del afk_users[user_id]
+    # BUG FIX: was keyed by user_id alone, so going AFK on one server and
+    # then posting on a DIFFERENT server (where the bot is also in) cleared
+    # your AFK status everywhere, not just the server you actually spoke in.
+    # Now keyed per (guild, user) so each server's AFK status is independent.
+    afk_key = f"{message.guild.id}_{message.author.id}"
+    if afk_key in afk_users:
+        del afk_users[afk_key]
         save_data(afk_users, AFK_FILE)
         await message.channel.send(f"👋 Welcome back, {message.author.mention}! You're no longer AFK.", delete_after=5)
 
@@ -2095,6 +2117,7 @@ async def on_message(message):
             await message.channel.send(f"⚠️ {message.author.mention}, don't repeat that! Warning {s}/3")
         elif s == 3:
             add_warning(
+                message.guild.id,
                 str(message.author.id),
                 "Repeated message spam (auto-detected by spam protection)",
                 bot.user.id,
@@ -2142,9 +2165,9 @@ async def on_message(message):
             print(f"⚠️ Emoji auto-react failed: {e}")
 
     for mention in message.mentions:
-        mention_id = str(mention.id)
-        if mention_id in afk_users:
-            data = afk_users[mention_id]
+        mention_afk_key = f"{message.guild.id}_{mention.id}"
+        if mention_afk_key in afk_users:
+            data = afk_users[mention_afk_key]
             reason = data['reason']
             try:
                 afk_time = datetime.fromisoformat(data['time'].replace('Z', '+00:00'))
@@ -2397,9 +2420,9 @@ def get_earned_badges(member: discord.Member, guild: discord.Guild) -> list[tupl
     if reps >= 5:
         earned.append(("⭐", "Reputable -- 5+ reputation points"))
 
-    if uid in marriages:
+    if uid in get_guild_marriages(guild.id):
         earned.append(("💍", "Taken -- currently married"))
-    if marriage_stats.get(uid, 0) >= 3:
+    if get_guild_marriage_stats(guild.id).get(uid, 0) >= 3:
         earned.append(("💔", "Serial Dater -- married 3+ times"))
 
     if uid in birthdays:
@@ -2762,14 +2785,17 @@ async def leaderboard(ctx):
 # 🛡️ MODERATION COMMANDS
 # --------------------------------------------------------
 
-def add_warning(user_id_str: str, reason: str, moderator_id: int, moderator_name: str):
+def add_warning(guild_id: int, user_id_str: str, reason: str, moderator_id: int, moderator_name: str):
     """Shared helper for creating a real, official warning entry -- used by both
     the ?warn command and the automated spam-protection system, so spam
-    warnings show up properly in ?warnings just like a mod-issued one would."""
-    if user_id_str not in warnings_data:
-        warnings_data[user_id_str] = []
+    warnings show up properly in ?warnings just like a mod-issued one would.
+    Scoped per-server -- a warning on one server doesn't show up on another."""
+    gid_str = str(guild_id)
+    warnings_data.setdefault(gid_str, {})
+    if user_id_str not in warnings_data[gid_str]:
+        warnings_data[gid_str][user_id_str] = []
 
-    warnings_data[user_id_str].append({
+    warnings_data[gid_str][user_id_str].append({
         "reason": reason,
         "moderator_id": moderator_id,
         "moderator_name": moderator_name,
@@ -2780,13 +2806,13 @@ def add_warning(user_id_str: str, reason: str, moderator_id: int, moderator_name
 @bot.command()
 @commands.has_permissions(kick_members=True)
 async def warn(ctx, member: discord.Member, *, reason="No reason provided"):
-    add_warning(str(member.id), reason, ctx.author.id, ctx.author.name)
+    add_warning(ctx.guild.id, str(member.id), reason, ctx.author.id, ctx.author.name)
 
     # BUG FIX: this used to only post in the channel and never actually DM the
     # warned user -- the message just said "has been warned" without any DM
     # ever being sent. Now it actually attempts the DM, with a real embed,
     # and the channel message reflects whether it landed.
-    total_warnings = len(warnings_data.get(str(member.id), []))
+    total_warnings = len(warnings_data.get(str(ctx.guild.id), {}).get(str(member.id), []))
     dm_embed = discord.Embed(
         title="⚠️ You've received a warning",
         description=f"You were warned in **{ctx.guild.name}**.",
@@ -2919,7 +2945,7 @@ async def mod_poll(ctx, member: discord.Member, votes_needed: int, action: str, 
                                  reason=f"Moderation poll passed ({yes_votes}/{votes_needed} votes). Reason: {reason}")
             await ctx.send(f"✅ **Poll passed** ({yes_votes}/{votes_needed} votes) -- {member.mention} has been timed out for {duration_minutes} minutes.")
         elif action == "warn":
-            add_warning(str(member.id), f"{reason} (via moderation poll, {yes_votes}/{votes_needed} votes)", ctx.author.id, ctx.author.name)
+            add_warning(ctx.guild.id, str(member.id), f"{reason} (via moderation poll, {yes_votes}/{votes_needed} votes)", ctx.author.id, ctx.author.name)
             try:
                 dm_embed = discord.Embed(
                     title="⚠️ You've received a warning",
@@ -3204,14 +3230,15 @@ async def unlock(ctx):
 
 # --- WARNING SYSTEM COMMANDS ---
 
-@bot.command(name="warnings", help="View a member's warnings.")
+@bot.command(name="warnings", help="View a member's warnings on this server.")
 @commands.has_permissions(kick_members=True)
 async def view_warnings(ctx, member: discord.Member):
-    warnings_data = load_data(WARNINGS_FILE)
+    gid = str(ctx.guild.id)
     user_id = str(member.id)
+    guild_warnings = warnings_data.get(gid, {})
 
-    if user_id not in warnings_data or not isinstance(warnings_data[user_id], list) or len(warnings_data[user_id]) == 0:
-        return await ctx.send(f"✅ **{member.display_name}** has a clean record.")
+    if user_id not in guild_warnings or not isinstance(guild_warnings[user_id], list) or len(guild_warnings[user_id]) == 0:
+        return await ctx.send(f"✅ **{member.display_name}** has a clean record on this server.")
 
     embed = discord.Embed(
         title=f"⚠️ Warning History: {member.display_name}",
@@ -3219,7 +3246,7 @@ async def view_warnings(ctx, member: discord.Member):
     )
     embed.set_thumbnail(url=member.display_avatar.url)
 
-    for i, warn in enumerate(warnings_data[user_id], 1):
+    for i, warn in enumerate(guild_warnings[user_id], 1):
         reason = warn.get('reason', 'No reason provided')
         mod_name = warn.get('moderator_name', 'Unknown Admin')
         date = warn.get('date', 'Unknown Date')
@@ -3235,23 +3262,24 @@ async def view_warnings(ctx, member: discord.Member):
 @bot.command(name="delwarn", help="Delete a specific warning by ID or 'all'. Usage: +delwarn @user 1")
 @commands.has_permissions(manage_messages=True)
 async def delete_warning(ctx, member: discord.Member, warn_id: str):
-    warnings_data = load_data(WARNINGS_FILE)
+    gid = str(ctx.guild.id)
     user_id = str(member.id)
+    guild_warnings = warnings_data.setdefault(gid, {})
 
-    if user_id not in warnings_data or not warnings_data[user_id]:
-        return await ctx.send("This user has no warnings to delete.")
+    if user_id not in guild_warnings or not guild_warnings[user_id]:
+        return await ctx.send("This user has no warnings to delete on this server.")
 
     if warn_id.lower() == "all":
-        warnings_data[user_id] = []
+        guild_warnings[user_id] = []
         save_data(warnings_data, WARNINGS_FILE)
-        await ctx.send(f"🗑️ Cleared all warnings for **{member.display_name}**.")
+        await ctx.send(f"🗑️ Cleared all warnings for **{member.display_name}** on this server.")
         await send_mod_log(ctx.guild, "All Warnings Cleared", f"**User:** {member.mention} ({member.id})", ctx.author)
         return
 
     try:
         idx = int(warn_id) - 1
-        if 0 <= idx < len(warnings_data[user_id]):
-            removed = warnings_data[user_id].pop(idx)
+        if 0 <= idx < len(guild_warnings[user_id]):
+            removed = guild_warnings[user_id].pop(idx)
             save_data(warnings_data, WARNINGS_FILE)
             await ctx.send(f"✅ Deleted Warning #{warn_id} ({removed['reason']}) for {member.mention}.")
             await send_mod_log(ctx.guild, "Warning Deleted", f"**User:** {member.mention} ({member.id})\n**Removed Reason:** {removed['reason']}", ctx.author)
@@ -3330,12 +3358,14 @@ class ConfirmRelationshipView(ui.View):
         self.disable_all()
 
         if self.kind == "marry":
-            marriages[str(self.requester.id)] = str(self.target.id)
-            marriages[str(self.target.id)] = str(self.requester.id)
+            guild_marriages = get_guild_marriages(interaction.guild.id)
+            guild_marriages[str(self.requester.id)] = str(self.target.id)
+            guild_marriages[str(self.target.id)] = str(self.requester.id)
             save_data(marriages, MARRIAGES_FILE)
 
-            marriage_stats[str(self.requester.id)] = marriage_stats.get(str(self.requester.id), 0) + 1
-            marriage_stats[str(self.target.id)] = marriage_stats.get(str(self.target.id), 0) + 1
+            guild_marriage_stats = get_guild_marriage_stats(interaction.guild.id)
+            guild_marriage_stats[str(self.requester.id)] = guild_marriage_stats.get(str(self.requester.id), 0) + 1
+            guild_marriage_stats[str(self.target.id)] = guild_marriage_stats.get(str(self.target.id), 0) + 1
             save_data(marriage_stats, MARRIAGE_STATS_FILE)
 
             await interaction.response.edit_message(
@@ -3344,12 +3374,13 @@ class ConfirmRelationshipView(ui.View):
             )
         else:
             uid, tid = str(self.requester.id), str(self.target.id)
-            friends.setdefault(uid, [])
-            friends.setdefault(tid, [])
-            if tid not in friends[uid]:
-                friends[uid].append(tid)
-            if uid not in friends[tid]:
-                friends[tid].append(uid)
+            guild_friends = get_guild_friends(interaction.guild.id)
+            guild_friends.setdefault(uid, [])
+            guild_friends.setdefault(tid, [])
+            if tid not in guild_friends[uid]:
+                guild_friends[uid].append(tid)
+            if uid not in guild_friends[tid]:
+                guild_friends[tid].append(uid)
             save_data(friends, FRIENDS_FILE)
 
             await interaction.response.edit_message(
@@ -3438,16 +3469,17 @@ class DivorceConsentView(ui.View):
                 pass
 
 async def resolve_existing_marriage(channel, person: discord.Member) -> bool:
+    guild = channel.guild
+    guild_marriages = get_guild_marriages(guild.id)
     uid = str(person.id)
-    if uid not in marriages:
+    if uid not in guild_marriages:
         return True
 
-    partner_id = int(marriages[uid])
-    guild = channel.guild
+    partner_id = int(guild_marriages[uid])
     partner = guild.get_member(partner_id)
     if not partner:
-        marriages.pop(uid, None)
-        marriages.pop(str(partner_id), None)
+        guild_marriages.pop(uid, None)
+        guild_marriages.pop(str(partner_id), None)
         save_data(marriages, MARRIAGES_FILE)
         return True
 
@@ -3461,8 +3493,8 @@ async def resolve_existing_marriage(channel, person: discord.Member) -> bool:
     if not consent_view.result:
         return False
 
-    marriages.pop(uid, None)
-    marriages.pop(str(partner_id), None)
+    guild_marriages.pop(uid, None)
+    guild_marriages.pop(str(partner_id), None)
     save_data(marriages, MARRIAGES_FILE)
     return True
 
@@ -3497,7 +3529,7 @@ class ShipMarryView(ui.View):
 
         other = self.user_b if clicker.id == self.user_a.id else self.user_a
 
-        if marriages.get(str(clicker.id)) == str(other.id):
+        if get_guild_marriages(interaction.guild.id).get(str(clicker.id)) == str(other.id):
             return await interaction.response.send_message("You're already married to them! 💍", ephemeral=True)
 
         await interaction.response.defer()
@@ -3613,34 +3645,37 @@ async def marry(ctx, member: discord.Member = None):
     if member.id == ctx.author.id:
         return await ctx.send("❌ You can't marry yourself!")
 
-    if str(ctx.author.id) in marriages:
-        return await ctx.send(f"❌ You're already married! Use `?divorce` first if you want to marry someone else.")
-    if str(member.id) in marriages:
-        return await ctx.send(f"❌ {member.display_name} is already married to someone else.")
+    guild_marriages = get_guild_marriages(ctx.guild.id)
+    if str(ctx.author.id) in guild_marriages:
+        return await ctx.send(f"❌ You're already married on this server! Use `?divorce` first if you want to marry someone else.")
+    if str(member.id) in guild_marriages:
+        return await ctx.send(f"❌ {member.display_name} is already married to someone else on this server.")
 
     view = ConfirmRelationshipView(ctx.author, member, "marry")
     view.message = await ctx.send(f"💍 {member.mention}, {ctx.author.mention} wants to marry you! Do you accept?", view=view)
 
-@bot.command(help="Divorces your current partner.")
+@bot.command(help="Divorces your current partner on this server.")
 async def divorce(ctx):
+    guild_marriages = get_guild_marriages(ctx.guild.id)
     uid = str(ctx.author.id)
-    if uid not in marriages:
-        return await ctx.send("❌ You're not currently married.")
+    if uid not in guild_marriages:
+        return await ctx.send("❌ You're not currently married on this server.")
 
-    partner_id = marriages.pop(uid)
-    marriages.pop(partner_id, None)
+    partner_id = guild_marriages.pop(uid)
+    guild_marriages.pop(partner_id, None)
     save_data(marriages, MARRIAGES_FILE)
 
     partner = ctx.guild.get_member(int(partner_id))
     partner_mention = partner.mention if partner else f"<@{partner_id}>"
     await ctx.send(f"💔 {ctx.author.mention} and {partner_mention} are now divorced.")
 
-@bot.command(name="marriages", aliases=["marriedmost"], help="All-time leaderboard of who's been married the most times (NOT current status -- use ?couple for that).")
+@bot.command(name="marriages", aliases=["marriedmost"], help="This server's all-time leaderboard of who's been married the most times (NOT current status -- use ?couple for that).")
 async def marriage_leaderboard(ctx):
-    if not marriage_stats:
-        return await ctx.send("💔 Nobody's been married yet on this server (or anywhere the bot's tracked it).")
+    guild_marriage_stats = get_guild_marriage_stats(ctx.guild.id)
+    if not guild_marriage_stats:
+        return await ctx.send("💔 Nobody's been married yet on this server.")
 
-    sorted_stats = sorted(marriage_stats.items(), key=lambda x: x[1], reverse=True)[:10]
+    sorted_stats = sorted(guild_marriage_stats.items(), key=lambda x: x[1], reverse=True)[:10]
     trophies = {0: "🥇", 1: "🥈", 2: "🥉"}
     lines = []
     for i, (uid, count) in enumerate(sorted_stats):
@@ -3648,19 +3683,20 @@ async def marriage_leaderboard(ctx):
         name = member.display_name if member else f"User {uid}"
         lines.append(f"{trophies.get(i, f'#{i + 1}')} **{name}**: married {count} time{'s' if count != 1 else ''}")
 
-    embed = discord.Embed(title="💍 Most Married (All-Time)", description="\n".join(lines), color=discord.Color.pink())
-    embed.set_footer(text="This counts total marriages ever, including ones that ended in divorce. Use ?couple @user to check someone's CURRENT status.")
+    embed = discord.Embed(title="💍 Most Married (All-Time, This Server)", description="\n".join(lines), color=discord.Color.pink())
+    embed.set_footer(text="This counts total marriages ever on this server, including ones that ended in divorce. Use ?couple @user to check someone's CURRENT status.")
     await ctx.send(embed=embed)
 
-@bot.command(help="Shows whether a user is currently married, and to whom.")
+@bot.command(help="Shows whether a user is currently married on this server, and to whom.")
 async def couple(ctx, member: discord.Member = None):
     member = member or ctx.author
     uid = str(member.id)
+    guild_marriages = get_guild_marriages(ctx.guild.id)
 
-    if uid not in marriages:
-        return await ctx.send(f"💔 {member.display_name} is not currently married to anyone.")
+    if uid not in guild_marriages:
+        return await ctx.send(f"💔 {member.display_name} is not currently married to anyone on this server.")
 
-    partner_id = marriages[uid]
+    partner_id = guild_marriages[uid]
     partner = ctx.guild.get_member(int(partner_id))
     partner_mention = partner.mention if partner else f"<@{partner_id}>"
     await ctx.send(f"💍 {member.mention} is currently married to {partner_mention}.")
@@ -3672,34 +3708,37 @@ async def friend(ctx, member: discord.Member = None):
     if member.id == ctx.author.id:
         return await ctx.send("❌ You can't friend yourself!")
 
-    if member.id in [int(f) for f in friends.get(str(ctx.author.id), [])]:
-        return await ctx.send(f"❌ You're already friends with {member.display_name}.")
+    guild_friends = get_guild_friends(ctx.guild.id)
+    if member.id in [int(f) for f in guild_friends.get(str(ctx.author.id), [])]:
+        return await ctx.send(f"❌ You're already friends with {member.display_name} on this server.")
 
     view = ConfirmRelationshipView(ctx.author, member, "friend")
     view.message = await ctx.send(f"🤝 {member.mention}, {ctx.author.mention} wants to be friends! Do you accept?", view=view)
 
-@bot.command(help="Removes a friend from your friends list.")
+@bot.command(help="Removes a friend from your friends list on this server.")
 async def unfriend(ctx, member: discord.Member = None):
     if member is None:
         return await ctx.send("❌ Usage: `?unfriend @user`")
 
+    guild_friends = get_guild_friends(ctx.guild.id)
     uid, tid = str(ctx.author.id), str(member.id)
-    if tid not in friends.get(uid, []):
-        return await ctx.send(f"❌ You're not friends with {member.display_name}.")
+    if tid not in guild_friends.get(uid, []):
+        return await ctx.send(f"❌ You're not friends with {member.display_name} on this server.")
 
-    friends[uid].remove(tid)
-    if uid in friends.get(tid, []):
-        friends[tid].remove(uid)
+    guild_friends[uid].remove(tid)
+    if uid in guild_friends.get(tid, []):
+        guild_friends[tid].remove(uid)
     save_data(friends, FRIENDS_FILE)
     await ctx.send(f"💔 {ctx.author.mention} and {member.mention} are no longer friends.")
 
-@bot.command(name="friendslist", aliases=["friends"], help="Shows a user's friends list.")
+@bot.command(name="friendslist", aliases=["friends"], help="Shows a user's friends list on this server.")
 async def friends_list(ctx, member: discord.Member = None):
     member = member or ctx.author
-    friend_ids = friends.get(str(member.id), [])
+    guild_friends = get_guild_friends(ctx.guild.id)
+    friend_ids = guild_friends.get(str(member.id), [])
 
     if not friend_ids:
-        return await ctx.send(f"📭 {member.display_name} doesn't have any friends registered yet.")
+        return await ctx.send(f"📭 {member.display_name} doesn't have any friends registered on this server yet.")
 
     names = []
     for fid in friend_ids:
@@ -4040,10 +4079,10 @@ async def delete_pvt_channel(ctx):
     private_channels.pop(str(channel_id), None)
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
 
-@bot.command(help="Sets your status to AFK.")
+@bot.command(help="Sets your status to AFK on this server.")
 async def afk(ctx, *, reason: str = "No reason provided"):
-    user_id = str(ctx.author.id)
-    afk_users[user_id] = {
+    afk_key = f"{ctx.guild.id}_{ctx.author.id}"
+    afk_users[afk_key] = {
         'reason': reason,
         'time': datetime.now(timezone.utc).isoformat()
     }
@@ -4381,12 +4420,16 @@ async def set_bot_about(ctx, *, text: str):
 @bot.command(name="afkclear")
 @commands.has_permissions(manage_messages=True)
 async def afk_clear(ctx, member: discord.Member):
-    afk_data = load_data(AFK_FILE) 
-    user_id = str(member.id)
+    # BUG FIX: this used to load_data() a fresh local copy from disk, clear
+    # from THAT, and save -- leaving the shared in-memory afk_users dict
+    # stale until the next restart (so the "welcome back" logic and mention
+    # check kept treating them as AFK anyway). Now it mutates the actual
+    # shared dict, and is scoped to this server only (see afk_key elsewhere).
+    afk_key = f"{ctx.guild.id}_{member.id}"
 
-    if user_id in afk_data:
-        del afk_data[user_id]
-        save_data(afk_data, AFK_FILE)
+    if afk_key in afk_users:
+        del afk_users[afk_key]
+        save_data(afk_users, AFK_FILE)
         await ctx.send(f"✅ AFK status for {member.display_name} has been cleared by a moderator.")
         await send_mod_log(ctx.guild, "AFK Force-Cleared", f"**User:** {member.mention}", ctx.author)
     else:
@@ -4838,8 +4881,8 @@ async def evolution(ctx, member: discord.Member = None):
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     reps = reputation.get(uid, 0)
     badges = get_earned_badges(member, ctx.guild)
-    is_married = uid in marriages
-    times_married = marriage_stats.get(uid, 0)
+    is_married = uid in get_guild_marriages(ctx.guild.id)
+    times_married = get_guild_marriage_stats(ctx.guild.id).get(uid, 0)
 
     first_joined = record.get("first_joined", "unknown")
     join_count = record.get("join_count", 1)
@@ -4885,8 +4928,8 @@ async def serverlore(ctx):
     top_user_id, top_count = max(counts.items(), key=lambda x: x[1], default=(None, 0))
     top_member = guild.get_member(int(top_user_id)) if top_user_id else None
 
-    total_warnings = sum(len(w) for w in warnings_data.values())
-    total_marriages_ever = sum(marriage_stats.values())
+    total_warnings = sum(len(w) for w in warnings_data.get(gid, {}).values())
+    total_marriages_ever = sum(marriage_stats.get(gid, {}).values())
     total_memories_saved = len(memory_bank.get(gid, []))
     total_triggers = len(triggers.get(gid, {}))
 
@@ -5354,16 +5397,18 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
 
     G = nx.Graph()
     relevant_ids = set()
+    guild_marriages = get_guild_marriages(guild.id)
+    guild_friends = get_guild_friends(guild.id)
 
     if center_id is not None:
         relevant_ids.add(center_id)
-        partner = marriages.get(str(center_id))
+        partner = guild_marriages.get(str(center_id))
         if partner:
             relevant_ids.add(int(partner))
-        for fid in friends.get(str(center_id), []):
+        for fid in guild_friends.get(str(center_id), []):
             relevant_ids.add(int(fid))
     else:
-        for uid_str in list(marriages.keys()) + list(friends.keys()):
+        for uid_str in list(guild_marriages.keys()) + list(guild_friends.keys()):
             relevant_ids.add(int(uid_str))
         relevant_ids = set(list(relevant_ids)[:40])  # cap so server-wide trees stay readable
 
@@ -5385,7 +5430,7 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
 
     seen_marriage_pairs = set()
     for uid in relevant_ids:
-        partner_str = marriages.get(str(uid))
+        partner_str = guild_marriages.get(str(uid))
         if partner_str:
             partner_id = int(partner_str)
             pair = tuple(sorted([uid, partner_id]))
@@ -5395,7 +5440,7 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
 
     seen_friend_pairs = set()
     for uid in relevant_ids:
-        for fid_str in friends.get(str(uid), []):
+        for fid_str in guild_friends.get(str(uid), []):
             fid = int(fid_str)
             pair = tuple(sorted([uid, fid]))
             if fid in relevant_ids and pair not in seen_friend_pairs and not G.has_edge(uid, fid):
