@@ -1146,6 +1146,79 @@ async def memory_resurface_loop_error(error):
     print(f"🚨 Memory Resurface Loop Error: {error}")
 
 # --------------------------------------------------------
+# 💀 BACKGROUND TASK: RANDOM BRUTAL ROAST
+# --------------------------------------------------------
+ROAST_OPTOUT_FILE = data_path('roast_optout.json')  # NEW: [user_id, ...] -- users excluded from the random ambient roast
+roast_optout = load_data(ROAST_OPTOUT_FILE, default=[])
+if roast_optout is None:
+    roast_optout = []
+
+@tasks.loop(hours=2.0)
+async def random_roast_loop():
+    """Occasionally (not every check -- keeps it feeling unpredictable) picks
+    a random recent chatter and fires off a genuinely savage AI roast based
+    on their ACTUAL recent messages -- ambient chaos nobody has to trigger."""
+    for guild in bot.guilds:
+        if random.random() > 0.35:  # ~35% chance per guild per check
+            continue
+
+        channel = get_configured_channel(guild, "leaderboard_channel_id", LEADERBOARD_CHANNEL_ID, LEADERBOARD_CHANNEL_NAME)
+        if not channel:
+            continue
+
+        try:
+            history = [m async for m in channel.history(limit=100) if not m.author.bot and m.content.strip()]
+        except Exception:
+            continue
+
+        by_author = defaultdict(list)
+        for m in history:
+            if str(m.author.id) in roast_optout:
+                continue
+            by_author[m.author.id].append(m.content)
+
+        candidates = {uid: msgs for uid, msgs in by_author.items() if len(msgs) >= 3}
+        if not candidates:
+            continue
+
+        target_id = random.choice(list(candidates.keys()))
+        target_member = guild.get_member(target_id)
+        if not target_member or target_member.bot:
+            continue
+
+        samples = " | ".join(candidates[target_id][-10:])[:700]
+        prompt = (
+            f"Here are real recent messages from a Discord user named {target_member.display_name}:\n{samples}\n\n"
+            "Write ONE brutal, savage, no-holds-barred roast (2-3 sentences), grounded specifically in the "
+            "actual content/vibe/energy of these messages -- reference something concrete from what they "
+            "said. Go hard, be genuinely witty and cutting, like a celebrity comedy roast. Do NOT attack "
+            "their race, ethnicity, religion, sexual orientation, gender identity, disability, or any other "
+            "protected characteristic, and don't use slurs or genuinely hateful language -- roast their "
+            "chat behavior/personality/vibe, not who they are as a person. Output only the roast."
+        )
+        try:
+            roast_text = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception as e:
+            print(f"⚠️ Random roast generation failed: {e}")
+            continue
+
+        embed = discord.Embed(
+            title=f"💀 Random Roast: {target_member.display_name}",
+            description=truncate_text(roast_text.strip(), 1000),
+            color=discord.Color.dark_red()
+        )
+        embed.set_thumbnail(url=target_member.display_avatar.url)
+        embed.set_footer(text="Didn't ask for this? Run ?roastoptout to be excluded.")
+        try:
+            await channel.send(embed=embed)
+        except Exception as e:
+            print(f"⚠️ Failed to post random roast: {e}")
+
+@random_roast_loop.error
+async def random_roast_loop_error(error):
+    print(f"🚨 Random Roast Loop Error: {error}")
+
+# --------------------------------------------------------
 # 🏆 BACKGROUND TASK: WEEKLY LEADERBOARD
 # --------------------------------------------------------
 @tasks.loop(time=time(hour=0, minute=0, tzinfo=IST_TIMEZONE))
@@ -1587,6 +1660,9 @@ async def on_ready():
 
     if not memory_resurface_loop.is_running():
         memory_resurface_loop.start()
+
+    if not random_roast_loop.is_running():
+        random_roast_loop.start()
 
     if not weekly_leaderboard_announcement.is_running():
         weekly_leaderboard_announcement.start()
@@ -5195,12 +5271,22 @@ async def impersonate_game(ctx):
         if not target_member:
             return await ctx.send("📭 Couldn't find a valid target, try again.")
 
-        samples = " | ".join(candidates[target_id][-15:])[:800]
+        # NEW: samples are already scoped to ONLY this user's own messages
+        # (by_author groups strictly by m.author.id above) -- if the fake
+        # message ever feels unrelated to them, that was a prompt/output
+        # quality issue, not a data-leak issue. Tightened below to keep the
+        # AI grounded in their actual topics/words instead of inventing
+        # something generic.
+        samples = " | ".join(candidates[target_id][-20:])[:1200]
         prompt = (
-            f"Here are some real messages from a Discord user:\n{samples}\n\n"
-            "Write ONE new message in the exact same writing style, tone, vocabulary, and typing quirks "
-            "(capitalization, punctuation habits, slang, emoji use) as this person, about a plausible "
-            "everyday topic. Output only the message, nothing else, no quotes."
+            f"Here are real messages actually sent by ONE specific Discord user (and only this user):\n{samples}\n\n"
+            "Write ONE new message that could believably have come from THIS SAME PERSON. It must reflect "
+            "their real writing style, tone, vocabulary, capitalization/punctuation habits, slang, and "
+            "emoji use from the samples above. Where natural, reuse specific topics, words, or phrasing "
+            "that actually appear in their samples rather than inventing an unrelated topic from scratch. "
+            "Do not write something generic that could be from anyone -- it should feel unmistakably like "
+            "it came from the same person who wrote those exact samples. Output only the message, nothing "
+            "else, no quotes, no explanation."
         )
         try:
             fake_message = await asyncio.to_thread(get_groq_text, prompt)
@@ -5928,6 +6014,22 @@ async def digest_optin_cmd(ctx):
         save_data(digest_optout, DIGEST_OPTOUT_FILE)
     await ctx.send("✅ You'll get the weekly digest DM again.")
 
+@bot.command(name="roastoptout", help="Opt out of the random ambient roast -- the bot won't pick you for it anymore.")
+async def roast_optout_cmd(ctx):
+    uid = str(ctx.author.id)
+    if uid not in roast_optout:
+        roast_optout.append(uid)
+        save_data(roast_optout, ROAST_OPTOUT_FILE)
+    await ctx.send("✅ You're excluded from the random roast now. Use `?roastoptin` to turn it back on.")
+
+@bot.command(name="roastoptin", help="Opt back in to the random ambient roast.")
+async def roast_optin_cmd(ctx):
+    uid = str(ctx.author.id)
+    if uid in roast_optout:
+        roast_optout.remove(uid)
+        save_data(roast_optout, ROAST_OPTOUT_FILE)
+    await ctx.send("✅ You're back in the pool for the random roast.")
+
 
 class HelpView(ui.View):
     def __init__(self, bot, author):
@@ -6120,6 +6222,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
+        embed.add_field(name="Random Ambient Roast", value="The bot occasionally posts a savage, unprompted AI roast of a random recent chatter, grounded in their real messages. Opt out with `?roastoptout` (back in with `?roastoptin`).", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
