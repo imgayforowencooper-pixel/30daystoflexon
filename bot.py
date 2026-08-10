@@ -1148,21 +1148,37 @@ async def memory_resurface_loop_error(error):
 # --------------------------------------------------------
 # 💀 BACKGROUND TASK: RANDOM BRUTAL ROAST
 # --------------------------------------------------------
-ROAST_OPTOUT_FILE = data_path('roast_optout.json')  # NEW: [user_id, ...] -- users excluded from the random ambient roast
-roast_optout = load_data(ROAST_OPTOUT_FILE, default=[])
-if roast_optout is None:
-    roast_optout = []
-
-@tasks.loop(hours=2.0)
-async def random_roast_loop():
-    """Occasionally (not every check -- keeps it feeling unpredictable) picks
-    a random recent chatter and fires off a genuinely savage AI roast based
-    on their ACTUAL recent messages -- ambient chaos nobody has to trigger."""
-    for guild in bot.guilds:
-        if random.random() > 0.35:  # ~35% chance per guild per check
+async def find_most_active_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
+    """Picks whichever text channel had the most recent message, using each
+    channel's last_message_id snowflake timestamp -- no extra API calls
+    needed. Works on any server automatically, no setup required (unlike
+    relying on a single configured/hardcoded channel that only exists on
+    one particular server)."""
+    best_channel = None
+    best_time = None
+    for channel in guild.text_channels:
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.read_message_history and perms.send_messages):
             continue
+        if channel.last_message_id is None:
+            continue
+        try:
+            msg_time = discord.utils.snowflake_time(channel.last_message_id)
+        except Exception:
+            continue
+        if best_time is None or msg_time > best_time:
+            best_time = msg_time
+            best_channel = channel
+    return best_channel
 
-        channel = get_configured_channel(guild, "leaderboard_channel_id", LEADERBOARD_CHANNEL_ID, LEADERBOARD_CHANNEL_NAME)
+@tasks.loop(minutes=10.0)
+async def random_roast_loop():
+    """Runs every 10 minutes, independently for every server the bot is in --
+    picks a random recent chatter in that server's most active channel and
+    fires off a genuinely savage AI roast based on their ACTUAL recent
+    messages. No opt-out -- every member is fair game."""
+    for guild in bot.guilds:
+        channel = await find_most_active_channel(guild)
         if not channel:
             continue
 
@@ -1173,8 +1189,6 @@ async def random_roast_loop():
 
         by_author = defaultdict(list)
         for m in history:
-            if str(m.author.id) in roast_optout:
-                continue
             by_author[m.author.id].append(m.content)
 
         candidates = {uid: msgs for uid, msgs in by_author.items() if len(msgs) >= 3}
@@ -1208,7 +1222,6 @@ async def random_roast_loop():
             color=discord.Color.dark_red()
         )
         embed.set_thumbnail(url=target_member.display_avatar.url)
-        embed.set_footer(text="Didn't ask for this? Run ?roastoptout to be excluded.")
         try:
             await channel.send(embed=embed)
         except Exception as e:
@@ -6014,22 +6027,6 @@ async def digest_optin_cmd(ctx):
         save_data(digest_optout, DIGEST_OPTOUT_FILE)
     await ctx.send("✅ You'll get the weekly digest DM again.")
 
-@bot.command(name="roastoptout", help="Opt out of the random ambient roast -- the bot won't pick you for it anymore.")
-async def roast_optout_cmd(ctx):
-    uid = str(ctx.author.id)
-    if uid not in roast_optout:
-        roast_optout.append(uid)
-        save_data(roast_optout, ROAST_OPTOUT_FILE)
-    await ctx.send("✅ You're excluded from the random roast now. Use `?roastoptin` to turn it back on.")
-
-@bot.command(name="roastoptin", help="Opt back in to the random ambient roast.")
-async def roast_optin_cmd(ctx):
-    uid = str(ctx.author.id)
-    if uid in roast_optout:
-        roast_optout.remove(uid)
-        save_data(roast_optout, ROAST_OPTOUT_FILE)
-    await ctx.send("✅ You're back in the pool for the random roast.")
-
 
 class HelpView(ui.View):
     def __init__(self, bot, author):
@@ -6222,7 +6219,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
-        embed.add_field(name="Random Ambient Roast", value="The bot occasionally posts a savage, unprompted AI roast of a random recent chatter, grounded in their real messages. Opt out with `?roastoptout` (back in with `?roastoptin`).", inline=False)
+        embed.add_field(name="Random Ambient Roast", value="Every 10 minutes, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
