@@ -1171,9 +1171,9 @@ async def find_most_active_channel(guild: discord.Guild) -> Optional[discord.Tex
             best_channel = channel
     return best_channel
 
-@tasks.loop(minutes=10.0)
+@tasks.loop(hours=1.0)
 async def random_roast_loop():
-    """Runs every 10 minutes, independently for every server the bot is in --
+    """Runs every hour, independently for every server the bot is in --
     picks a random recent chatter in that server's most active channel and
     fires off a genuinely savage AI roast based on their ACTUAL recent
     messages. No opt-out -- every member is fair game."""
@@ -6219,7 +6219,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
-        embed.add_field(name="Random Ambient Roast", value="Every 10 minutes, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
+        embed.add_field(name="Random Ambient Roast", value="Every hour, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
