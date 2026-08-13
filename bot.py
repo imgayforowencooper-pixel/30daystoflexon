@@ -6,6 +6,7 @@ import os
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone, time 
 from discord import ui, ButtonStyle, Interaction, Embed
+from discord import app_commands
 import sys
 import re 
 import base64
@@ -290,6 +291,7 @@ NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣
 
 current_bot_status = discord.Status.online
 current_bot_activity = None
+slash_commands_synced = False  # NEW: guards against re-syncing the slash command tree on every reconnect
 
 # --- INTENTS & BOT INITIALIZATION ---
 intents = discord.Intents.default()
@@ -1171,9 +1173,9 @@ async def find_most_active_channel(guild: discord.Guild) -> Optional[discord.Tex
             best_channel = channel
     return best_channel
 
-@tasks.loop(hours=1.0)
+@tasks.loop(hours=6.0)
 async def random_roast_loop():
-    """Runs every hour, independently for every server the bot is in --
+    """Runs every 6 hours, independently for every server the bot is in --
     picks a random recent chatter in that server's most active channel and
     fires off a genuinely savage AI roast based on their ACTUAL recent
     messages. No opt-out -- every member is fair game."""
@@ -1688,6 +1690,18 @@ async def on_ready():
 
     if not temp_role_cleanup_loop.is_running():
         temp_role_cleanup_loop.start()
+
+    # NEW: registers /av, /rate, /afk (and any other slash commands) with
+    # Discord. Global sync can take up to ~1 hour to show up everywhere the
+    # first time -- that's a Discord-side propagation delay, not a bug.
+    global slash_commands_synced
+    if not slash_commands_synced:
+        try:
+            await bot.tree.sync()
+            slash_commands_synced = True
+            print("✅ Slash commands synced.")
+        except Exception as e:
+            print(f"🚨 Slash command sync failed: {e}")
 
     # NEW: seed active_voice_sessions with anyone already sitting in a voice
     # channel when the bot (re)starts, so their time counts from now instead
@@ -4168,34 +4182,97 @@ async def delete_pvt_channel(ctx):
     private_channels.pop(str(channel_id), None)
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
 
-@bot.command(help="Sets your status to AFK on this server.")
-async def afk(ctx, *, reason: str = "No reason provided"):
-    afk_key = f"{ctx.guild.id}_{ctx.author.id}"
-    afk_users[afk_key] = {
-        'reason': reason,
-        'time': datetime.now(timezone.utc).isoformat()
-    }
+# NEW: shared logic used by both the ?afk prefix command and the /afk slash
+# command, so the two stay in sync instead of duplicating the AFK logic.
+async def apply_afk(user_id: int, guild: Optional[discord.Guild], reason: str) -> str:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if guild is not None:
+        afk_key = f"{guild.id}_{user_id}"
+        afk_users[afk_key] = {'reason': reason, 'time': now_iso}
+        save_data(afk_users, AFK_FILE)
+        return f"😴 You're now AFK on **{guild.name}**: **{reason}**."
+
+    mutual_guilds = [g for g in bot.guilds if g.get_member(user_id)]
+    if not mutual_guilds:
+        return "❌ I don't share any servers with you, so there's nowhere to mark you AFK."
+    for g in mutual_guilds:
+        afk_users[f"{g.id}_{user_id}"] = {'reason': reason, 'time': now_iso}
     save_data(afk_users, AFK_FILE)
-    await ctx.send(f"😴 {ctx.author.mention} is now AFK: **{reason}**.")
+    return f"😴 You're now AFK on all {len(mutual_guilds)} server(s) we share: **{reason}**."
 
-@bot.command(help="Shows the avatar of a user. Mods can override this with ?addav.")
-async def av(ctx, member: Optional[discord.Member]):
-    member = member or ctx.author
+@bot.command(help="Sets your status to AFK. Works in a server (that server only) or in DM with the bot (applies across every mutual server).")
+async def afk(ctx, *, reason: str = "No reason provided"):
+    message = await apply_afk(ctx.author.id, ctx.guild, reason)
+    if ctx.guild is not None:
+        await ctx.send(message.replace("You're", f"{ctx.author.mention} is", 1) if message.startswith("😴") else message)
+    else:
+        await ctx.author.send(message)
 
-    # NEW: if a mod has set a custom avatar override for this user (?addav),
-    # show that instead of their real Discord avatar. This is global -- set
-    # once, shows the same everywhere this bot is added, on any server.
+# NEW: /afk slash command -- registered as user-installable so it can be run
+# anywhere, including in a DM between two other people, IF the bot's
+# Developer Portal has "User Install" enabled for this application. If it
+# hasn't been enabled there, this still works fine as a normal slash command
+# inside servers/the bot's own DMs -- nothing is lost either way.
+@bot.tree.command(name="afk", description="Set yourself AFK")
+@app_commands.describe(reason="Why you're AFK (optional)")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def afk_slash(interaction: discord.Interaction, reason: str = "No reason provided"):
+    message = await apply_afk(interaction.user.id, interaction.guild, reason)
+    await interaction.response.send_message(message)
+
+# NEW: shared logic used by both ?av and /av.
+async def build_avatar_embed(requester_display_name: str, member) -> tuple:
     override = custom_avatars.get(str(member.id))
     if override and os.path.exists(override["path"]):
         embed = discord.Embed(title=f"Avatar for {member.display_name}", color=discord.Color.blue())
         file = discord.File(override["path"], filename="avatar.png")
         embed.set_image(url="attachment://avatar.png")
-        embed.set_footer(text=f"Requested by {ctx.author.display_name} • Custom avatar set by a moderator")
-        return await ctx.send(embed=embed, file=file)
+        embed.set_footer(text=f"Requested by {requester_display_name} • Custom avatar set by a moderator")
+        return embed, file
 
     embed = discord.Embed(title=f"Avatar for {member.display_name}", color=discord.Color.blue())
     embed.set_image(url=member.display_avatar.url)
-    embed.set_footer(text=f"Requested by {ctx.author.display_name}")
+    embed.set_footer(text=f"Requested by {requester_display_name}")
+    return embed, None
+
+@bot.command(help="Shows the avatar of a user. Mods can override this with ?addav. Works in DM too.")
+async def av(ctx, member: Optional[discord.User]):
+    member = member or ctx.author
+    embed, file = await build_avatar_embed(ctx.author.display_name, member)
+    if file:
+        await ctx.send(embed=embed, file=file)
+    else:
+        await ctx.send(embed=embed)
+
+@bot.tree.command(name="av", description="Shows your avatar, or another user's")
+@app_commands.describe(user="Whose avatar to show (optional, defaults to you)")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def av_slash(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    member = user or interaction.user
+    embed, file = await build_avatar_embed(interaction.user.display_name, member)
+    if file:
+        await interaction.response.send_message(embed=embed, file=file)
+    else:
+        await interaction.response.send_message(embed=embed)
+
+@bot.command(name="admindms", help="Shows which commands work in DM with the bot.")
+async def admin_dms_info(ctx):
+    embed = discord.Embed(
+        title="📬 Commands That Work in DM",
+        description=(
+            "Most commands need a server, but these work directly in DM with me, with anyone.\n\n"
+            "`/av`, `/rate`, and `/afk` are also available as **slash commands** -- if User Install is "
+            "enabled for this bot in its Developer Portal, those even work inside a DM between you and "
+            "someone else (not just DMs with me), since slash commands from a user-installed app don't "
+            "need the bot to be a member of the channel at all."
+        ),
+        color=discord.Color.blurple()
+    )
+    embed.add_field(name="`?av [user]` / `/av [user]`", value="Shows your avatar, or any user's (by mention/ID) if we share a server.", inline=False)
+    embed.add_field(name="`?rate [user]` / `/rate [user]`", value="AI-rates an avatar. Limited to once a day per person -- shared between prefix and slash use, not separate limits.", inline=False)
+    embed.add_field(name="`?afk [reason]` / `/afk [reason]`", value="Sets you AFK across every server we both share, all at once.", inline=False)
     await ctx.send(embed=embed)
 
 @bot.command(name="addav", usage="@user (attach an image)", help="[Mods only] Sets a custom avatar override for a user -- shows on ?av everywhere this bot is, until a mod removes it.")
@@ -4689,17 +4766,34 @@ async def talk(ctx, *, query):
             track_talk_message(m.id, ctx.author.id)
 
 
-@bot.command(help="Rates a user's avatar using AI vision. Limited to once per day per person.")
-async def rate(ctx, member: discord.Member = None):
-    """Rates a user's avatar using Gemini vision -- actually looks at the image
-    instead of guessing from their username."""
-    member = member or ctx.author
+RATE_PROMPT = (
+    "You're looking at this Discord user's profile picture. Look at the actual pixels carefully -- "
+    "do not guess based on what a 'typical' Discord avatar might be. Reply with exactly these sections:\n"
+    "0. **What's literally visible** -- one plain sentence stating only concrete, directly-observable "
+    "facts: subject type (real photo / anime-style drawing / 3D render / logo / meme / abstract / etc.), "
+    "dominant colors, and rough composition. Do not name anyone yet in this step.\n"
+    "1. **Identification** -- Based ONLY on what you described in step 0, figure out what/who is in "
+    "the picture. If it's a real celebrity, public figure, athlete, or influencer, name them "
+    "specifically. If it's a fictional character (anime, cartoon, video game, movie, comic, meme), "
+    "name the character AND the franchise. Only make an identification if the visual details actually "
+    "support it -- if you're genuinely not confident, say plainly 'not confident enough to identify' "
+    "instead of guessing a name. If it's clearly just an original photo/drawing/abstract image with no "
+    "recognizable character, say that instead.\n"
+    "2. **Rating** -- A rating out of 10 (e.g. '7/10'), grounded strictly in what you described in step "
+    "0: image quality/resolution, composition, crop, and how well it works as a profile picture. Use "
+    "the full 1-10 range -- blurry/low-effort/awkwardly-cropped scores low (2-4), fine-but-generic "
+    "scores mid (5-6), genuinely strong and well-composed scores high (8-10).\n"
+    "3. **Description** -- 1-2 sentences on what's visible, referencing your step 0 observations.\n"
+    "4. **Suggestion** -- One specific, useful tip to improve it.\n"
+    "Only report step 0 through 4, be direct and a little witty, and never state something as fact "
+    "that you didn't actually observe in the image. Keep the whole reply under 150 words."
+)
 
-    # NEW: 1 use per day per person (whoever runs the command, not whoever's
-    # being rated) -- protects the shared Gemini daily quota from getting
-    # burned by repeated calls.
-    invoker_id = str(ctx.author.id)
-    last_used_str = rate_usage.get(invoker_id)
+async def build_rate_response(invoker_id: int, member) -> tuple:
+    """Returns (embed, error_message) -- exactly one is non-None. Shared by
+    ?rate and /rate so the daily limit is enforced identically either way."""
+    invoker_str = str(invoker_id)
+    last_used_str = rate_usage.get(invoker_str)
     if last_used_str:
         last_used = datetime.fromisoformat(last_used_str)
         elapsed = datetime.now(timezone.utc) - last_used
@@ -4707,52 +4801,22 @@ async def rate(ctx, member: discord.Member = None):
             remaining = timedelta(seconds=86400) - elapsed
             hours, remainder = divmod(int(remaining.total_seconds()), 3600)
             minutes = remainder // 60
-            return await ctx.send(f"⏳ You can only use `?rate` once per day. Try again in **{hours}h {minutes}m**.")
+            return None, f"⏳ You can only use `?rate`/`/rate` once per day. Try again in **{hours}h {minutes}m**."
 
     try:
         avatar_asset = member.display_avatar.with_size(512).with_format("png")
         avatar_bytes = await avatar_asset.read()
     except Exception as e:
-        print(f"🚨 Failed to fetch avatar for ?rate: {e}")
-        return await ctx.send("❌ Couldn't fetch that user's avatar.")
-
-    prompt = (
-        "You're looking at this Discord user's profile picture. Look at the actual pixels carefully -- "
-        "do not guess based on what a 'typical' Discord avatar might be. Reply with exactly these sections:\n"
-        "0. **What's literally visible** -- one plain sentence stating only concrete, directly-observable "
-        "facts: subject type (real photo / anime-style drawing / 3D render / logo / meme / abstract / etc.), "
-        "dominant colors, and rough composition. Do not name anyone yet in this step.\n"
-        "1. **Identification** -- Based ONLY on what you described in step 0, figure out what/who is in "
-        "the picture. If it's a real celebrity, public figure, athlete, or influencer, name them "
-        "specifically. If it's a fictional character (anime, cartoon, video game, movie, comic, meme), "
-        "name the character AND the franchise. Only make an identification if the visual details actually "
-        "support it -- if you're genuinely not confident, say plainly 'not confident enough to identify' "
-        "instead of guessing a name. If it's clearly just an original photo/drawing/abstract image with no "
-        "recognizable character, say that instead.\n"
-        "2. **Rating** -- A rating out of 10 (e.g. '7/10'), grounded strictly in what you described in step "
-        "0: image quality/resolution, composition, crop, and how well it works as a profile picture. Use "
-        "the full 1-10 range -- blurry/low-effort/awkwardly-cropped scores low (2-4), fine-but-generic "
-        "scores mid (5-6), genuinely strong and well-composed scores high (8-10).\n"
-        "3. **Description** -- 1-2 sentences on what's visible, referencing your step 0 observations.\n"
-        "4. **Suggestion** -- One specific, useful tip to improve it.\n"
-        "Only report step 0 through 4, be direct and a little witty, and never state something as fact "
-        "that you didn't actually observe in the image. Keep the whole reply under 150 words."
-    )
+        print(f"🚨 Failed to fetch avatar for rate: {e}")
+        return None, "❌ Couldn't fetch that user's avatar."
 
     try:
-        # UPDATED: back to Gemini -- Groq's vision model kept hitting API
-        # parameter conflicts (can't set include_reasoning + reasoning_format
-        # together) and had leaked reasoning-text issues. Gemini doesn't have
-        # that reasoning-model quirk. Same prompt/temperature as before, just
-        # a different backend.
-        response = await asyncio.to_thread(get_gemini_vision_text, avatar_bytes, "image/png", prompt, 0.5)
+        response = await asyncio.to_thread(get_gemini_vision_text, avatar_bytes, "image/png", RATE_PROMPT, 0.5)
     except Exception as e:
-        print(f"🚨 Gemini vision error in ?rate: {e}")
-        return await ctx.send("❌ Sorry, the rating service is temporarily unavailable. Try again in a bit.")
+        print(f"🚨 Gemini vision error in rate: {e}")
+        return None, "❌ Sorry, the rating service is temporarily unavailable. Try again in a bit."
 
-    # NEW: only counts against the daily limit on success -- a failed call
-    # (e.g. quota hit, API error) shouldn't cost the person their daily use.
-    rate_usage[invoker_id] = datetime.now(timezone.utc).isoformat()
+    rate_usage[invoker_str] = datetime.now(timezone.utc).isoformat()
     save_data(rate_usage, RATE_USAGE_FILE)
 
     embed = discord.Embed(
@@ -4761,8 +4825,29 @@ async def rate(ctx, member: discord.Member = None):
         color=0xFFD700
     )
     embed.set_thumbnail(url=member.display_avatar.url)
+    return embed, None
 
-    await ctx.send(embed=embed)
+@bot.command(help="Rates a user's avatar using AI vision. Limited to once per day per person, whether used in a server or DM.")
+async def rate(ctx, member: discord.User = None):
+    member = member or ctx.author
+    embed, error = await build_rate_response(ctx.author.id, member)
+    if error:
+        await ctx.send(error)
+    else:
+        await ctx.send(embed=embed)
+
+@bot.tree.command(name="rate", description="AI-rates an avatar (once per day, shared with ?rate)")
+@app_commands.describe(user="Whose avatar to rate (optional, defaults to you)")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def rate_slash(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    member = user or interaction.user
+    await interaction.response.defer()
+    embed, error = await build_rate_response(interaction.user.id, member)
+    if error:
+        await interaction.followup.send(error)
+    else:
+        await interaction.followup.send(embed=embed)
 
 @bot.command(help="AI reads the recent chat and gives a fun read on the server's current vibe/energy.")
 async def vibecheck(ctx):
@@ -6219,7 +6304,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
-        embed.add_field(name="Random Ambient Roast", value="Every hour, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
+        embed.add_field(name="Random Ambient Roast", value="Every 6 hours, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
