@@ -33,6 +33,17 @@ except ImportError:
     FAMILY_TREE_AVAILABLE = False
     print("⚠️ matplotlib/networkx not installed -- ?familytree will be unavailable until they're added to requirements.txt.")
 
+# NEW: optional dependency for ?genpfp image resizing (letterbox-to-square so
+# nothing gets cropped when Discord forces the avatar into a square). Wrapped
+# in try/except so a missing package doesn't crash the whole bot -- ?genpfp
+# just reports unavailable until Pillow is added to requirements.txt.
+try:
+    from PIL import Image
+    PFP_TOOLS_AVAILABLE = True
+except ImportError:
+    PFP_TOOLS_AVAILABLE = False
+    print("⚠️ Pillow not installed -- ?genpfp will be unavailable until it's added to requirements.txt.")
+
 # NEW: Load variables from a .env file sitting next to bot.py.
 # Useful on hosts that don't expose an environment-variables UI.
 load_dotenv()
@@ -58,11 +69,16 @@ groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 # auto-caption run on Groq (same key, much higher free-tier limits) instead
 # of Gemini, which was hitting its 20-requests/day free cap.
 GROQ_TEXT_MODEL = "openai/gpt-oss-120b"
-# NEW: ?talk specifically was asked back on the old model for its personality/
-# tone -- everything else stays on GROQ_TEXT_MODEL above. HEADS UP: this model
-# is still being shut down by Groq on 08/16/26 regardless -- ?talk WILL break
-# again on that date unless this gets migrated before then.
-GROQ_CHAT_MODEL = "llama-3.3-70b-versatile"
+# UPDATED (fix for Groq's 08/16/26 shutdown of llama-3.3-70b-versatile):
+# ?talk (and the new ?bnstory roleplay) were pinned to llama-3.3-70b-versatile
+# specifically for its personality/tone, but Groq retired that model on
+# 08/16/26. Per Groq's own migration guidance for llama-3.3-70b-versatile
+# (console.groq.com/docs/deprecations), the recommended replacement is
+# openai/gpt-oss-120b -- same as GROQ_TEXT_MODEL. Since gpt-oss-120b is a
+# reasoning model, GROQ_CHAT_REASONING_KWARGS below (mirrors the fix already
+# applied to GROQ_TEXT_MODEL) is required or its internal chain-of-thought
+# leaks into .content, the same bug that used to hit ?rate/auto-caption.
+GROQ_CHAT_MODEL = "openai/gpt-oss-120b"
 GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- could change/move without much notice, but it's the only vision option Groq currently offers
 
 # BUG FIX: both GROQ_TEXT_MODEL and GROQ_VISION_MODEL are "reasoning" models
@@ -75,6 +91,11 @@ GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- cou
 # return the final answer.
 GROQ_TEXT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "low"}
 GROQ_VISION_REASONING_KWARGS = {"reasoning_effort": "none", "reasoning_format": "hidden"}  # BUG FIX: include_reasoning + reasoning_format together = 400 invalid_request_error, Groq rejects the combo
+# NEW: same reasoning-suppression fix, applied to GROQ_CHAT_MODEL now that it
+# also points at a reasoning model (see UPDATED note above). A touch higher
+# effort than the other two ("low" instead of "none") since ?talk/?bnstory
+# benefit from a bit more coherence than a one-shot caption/rating does.
+GROQ_CHAT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "low"}
 
 # Create the client and start a chat session
 def get_groq_text(prompt):
@@ -190,6 +211,7 @@ def get_groq_chat_response(user_id: int, prompt: str) -> str:
     completion = groq_client.chat.completions.create(
         model=GROQ_CHAT_MODEL,
         messages=messages,
+        **GROQ_CHAT_REASONING_KWARGS,
     )
     reply = completion.choices[0].message.content
 
@@ -267,6 +289,7 @@ DIGEST_OPTOUT_FILE = data_path('digest_optout.json')  # NEW: [user_id, ...] -- u
 VOICE_TIME_FILE = data_path('voice_time_together.json')  # NEW: { guild_id: { "id1-id2" (sorted pair): total_seconds_together } } -- for ?twin
 RATE_USAGE_FILE = data_path('rate_usage.json')  # NEW: { user_id: iso_timestamp_of_last_use } -- enforces the 1/day ?rate limit
 ROLE_MENU_CONFIG_FILE = data_path('role_menu_config.json')  # NEW: { guild_id: { category_name: [role_name, ...] } } -- ?setup_roles categories/options, mod-extendable via ?addnewcategory/?addnewsetup
+STORY_SESSIONS_FILE = data_path('story_sessions.json')  # NEW: { thread_id: {...} } -- active ?bnstory roleplay sessions, see the ?bnstory section below
 
 # --- LEADERBOARD CONFIG ---
 LEADERBOARD_CHANNEL_NAME = "general" 
@@ -413,6 +436,9 @@ if rate_usage is None:
 role_menu_config = load_data(ROLE_MENU_CONFIG_FILE, default={})  # NEW: { guild_id: { category_name: [role_name, ...] } }
 if role_menu_config is None:
     role_menu_config = {}
+story_sessions = load_data(STORY_SESSIONS_FILE, default={})  # NEW: { thread_id: {...} } -- see ?bnstory section
+if story_sessions is None:
+    story_sessions = {}
 # In-memory only (doesn't need to survive a restart -- worst case one VC
 # session's time before a redeploy doesn't get counted, no big deal):
 # { (guild_id, channel_id): { user_id: join_datetime } }
@@ -570,7 +596,6 @@ async def safe_send(destination, text: str, reply_to=None):
             msg = await destination.send(chunk)
         sent_messages.append(msg)
     return sent_messages
-
 
 
 # --------------------------------------------------------
@@ -1661,6 +1686,11 @@ async def on_ready():
             non_empty = {name: roles for name, roles in categories.items() if roles}
             for chunk in chunk_categories(non_empty, size=5):
                 bot.add_view(DynamicRolePicker(chunk))
+        # NEW: ?bnstory's genre-select and continue-or-stop views are
+        # persistent (custom_id-based, no per-instance state) so they keep
+        # working across a restart/redeploy -- see the ?bnstory section.
+        bot.add_view(StoryGenreView())
+        bot.add_view(StoryContinueView())
     except Exception as e:
         print(f"🚨 Failed to register persistent views: {e}")
 
@@ -1690,6 +1720,11 @@ async def on_ready():
 
     if not temp_role_cleanup_loop.is_running():
         temp_role_cleanup_loop.start()
+
+    # NEW: catches ?bnstory sessions whose timer ran out while idle (see the
+    # ?bnstory section for why this is needed alongside the inline check).
+    if not story_expiry_check_loop.is_running():
+        story_expiry_check_loop.start()
 
     # NEW: registers /av, /rate, /afk (and any other slash commands) with
     # Discord. Global sync can take up to ~1 hour to show up everywhere the
@@ -1891,6 +1926,16 @@ async def on_guild_channel_delete(channel):
     if str(channel.id) in private_channels:
         private_channels.pop(str(channel.id), None)
         save_data(private_channels, PRIVATE_CHANNELS_FILE)
+
+# NEW: keeps story_sessions.json clean if a ?bnstory thread gets deleted some
+# other way (archived-and-auto-purged, a mod deletes it manually, etc.) --
+# otherwise a stale entry could later collide with a reused/duplicate thread ID.
+@bot.event
+async def on_thread_delete(thread):
+    tid = str(thread.id)
+    if tid in story_sessions:
+        story_sessions.pop(tid, None)
+        save_story_sessions()
 
 @bot.event
 async def on_message_delete(message):
@@ -2132,6 +2177,17 @@ async def on_message(message):
             delete_after=15
         )
         return
+
+    # NEW: ?bnstory active roleplay -- if this message is inside an active
+    # story thread, route it to the AI instead of falling through to the
+    # rest of the normal message-handling pipeline below (spam tracking,
+    # highlights, restricted words, etc. don't apply inside a story).
+    if isinstance(message.channel, discord.Thread):
+        story_session = story_sessions.get(str(message.channel.id))
+        if story_session and story_session.get("state") == "active" and not content.startswith(bot.command_prefix):
+            await handle_story_message(message, story_session)
+            await bot.process_commands(message)
+            return
 
     if (
         message.reference is not None
@@ -2757,7 +2813,6 @@ async def send_scheduled_dm(ctx, recipient: discord.User, title: str, date_str: 
         return await ctx.send("❌ Cannot send scheduled DMs to other bots.")
     
     await create_reminder(ctx, title, date_str, time_str, private=False, recipient_id=recipient.id)
-
 
 # --------------------------------------------------------
 # 🎂 BIRTHDAY COMMAND
@@ -3855,7 +3910,6 @@ async def friends_list(ctx, member: discord.Member = None):
     )
     await ctx.send(embed=embed)
 
-
 # --------------------------------------------------------
 # 🔨 UTILITY COMMANDS
 # --------------------------------------------------------
@@ -3866,35 +3920,15 @@ async def ping(ctx):
 
 @bot.command(name="gl", aliases=["invite", "invitelink"], help="Gives you a link to add this bot to another server.")
 async def get_invite_link(ctx):
-    """Generates the bot's invite link on the fly using its own application ID --
-    no Developer Portal access needed, since discord.py already knows this the
-    moment the bot logs in (a bot's own ID IS its OAuth2 client ID)."""
     permissions = discord.Permissions(
-        view_channel=True,
-        send_messages=True,
-        send_messages_in_threads=True,
-        create_public_threads=True,
-        embed_links=True,
-        attach_files=True,
-        read_message_history=True,
-        add_reactions=True,
-        manage_messages=True,
-        manage_roles=True,
-        manage_nicknames=True,
-        manage_channels=True,
-        manage_emojis_and_stickers=True,
-        kick_members=True,
-        ban_members=True,
-        moderate_members=True,
-        mention_everyone=True,
-        view_audit_log=True,
+        view_channel=True, send_messages=True, send_messages_in_threads=True,
+        create_public_threads=True, embed_links=True, attach_files=True,
+        read_message_history=True, add_reactions=True, manage_messages=True,
+        manage_roles=True, manage_nicknames=True, manage_channels=True,
+        manage_emojis_and_stickers=True, kick_members=True, ban_members=True,
+        moderate_members=True, mention_everyone=True, view_audit_log=True,
     )
-    invite_url = discord.utils.oauth_url(
-        bot.application_id,
-        permissions=permissions,
-        scopes=("bot", "applications.commands"),
-    )
-
+    invite_url = discord.utils.oauth_url(bot.application_id, permissions=permissions, scopes=("bot", "applications.commands"))
     embed = discord.Embed(
         title=f"🔗 Add {bot.user.name} to your server!",
         description=f"[**Click here to invite {bot.user.name}**]({invite_url})",
@@ -3906,42 +3940,26 @@ async def get_invite_link(ctx):
 @bot.command(name="setchannel", usage="<birthday|leaderboard|hallfame|suggestions> [#channel]", help="[Mods only] Sets which channel a feature posts to on THIS server.")
 @commands.has_permissions(manage_guild=True)
 async def set_feature_channel(ctx, feature: str, channel: discord.TextChannel = None):
-    """Configures per-server channels for birthday/leaderboard/hall-of-fame/suggestions.
-    Each server needs to run this once per feature -- channel IDs are unique to a
-    single server, so there's no way for the bot to guess the right channel otherwise."""
     feature = feature.lower()
     key_map = {
-        "birthday": "birthday_channel_id",
-        "leaderboard": "leaderboard_channel_id",
-        "hallfame": "hall_of_fame_channel_id",
-        "hall_of_fame": "hall_of_fame_channel_id",
-        "suggestions": "suggestion_channel_id",
-        "suggestion": "suggestion_channel_id",
-        # NEW: previously hardcoded to one server's channel IDs, which is why
-        # welcome messages/mod logs/ghost pings only ever showed up on the main
-        # server no matter which server they happened on.
-        "welcome": "welcome_channel_id",
-        "modlog": "mod_log_channel_id",
-        "mod_log": "mod_log_channel_id",
-        "ghostlog": "ghost_log_channel_id",
-        "ghost_log": "ghost_log_channel_id",
-        "eulogy": "eulogy_channel_id",
-        "confessions": "confessions_channel_id",
-        "confession": "confessions_channel_id",
+        "birthday": "birthday_channel_id", "leaderboard": "leaderboard_channel_id",
+        "hallfame": "hall_of_fame_channel_id", "hall_of_fame": "hall_of_fame_channel_id",
+        "suggestions": "suggestion_channel_id", "suggestion": "suggestion_channel_id",
+        "welcome": "welcome_channel_id", "modlog": "mod_log_channel_id", "mod_log": "mod_log_channel_id",
+        "ghostlog": "ghost_log_channel_id", "ghost_log": "ghost_log_channel_id",
+        "eulogy": "eulogy_channel_id", "confessions": "confessions_channel_id", "confession": "confessions_channel_id",
     }
     if feature not in key_map:
         return await ctx.send(
             "❌ Feature must be one of: `birthday`, `leaderboard`, `hallfame`, `suggestions`, `welcome`, `modlog`, `ghostlog`, `eulogy`, `confessions`.\n"
             "Usage: `?setchannel birthday #general` (or just `?setchannel birthday` while sitting in the target channel)."
         )
-
     target_channel = channel or ctx.channel
     gid = str(ctx.guild.id)
     if gid not in server_config:
         server_config[gid] = {}
     server_config[gid][key_map[feature]] = str(target_channel.id)
     save_data(server_config, SERVER_CONFIG_FILE)
-
     await ctx.send(f"✅ **{feature.capitalize()}** messages will now post in {target_channel.mention} on this server.")
     await send_mod_log(ctx.guild, "Server Config Changed", f"**Feature:** {feature}\n**Channel:** {target_channel.mention}", ctx.author)
 
@@ -3952,7 +3970,6 @@ async def add_hof_source(ctx, channel: discord.TextChannel):
     server_config.setdefault(gid, {}).setdefault("hof_source_channel_ids", [])
     if str(channel.id) in server_config[gid]["hof_source_channel_ids"]:
         return await ctx.send(f"❌ {channel.mention} is already whitelisted for Hall of Fame.")
-
     server_config[gid]["hof_source_channel_ids"].append(str(channel.id))
     save_data(server_config, SERVER_CONFIG_FILE)
     await ctx.send(f"✅ {channel.mention} is now whitelisted -- its messages can qualify for Hall of Fame. Only whitelisted channels count from now on.")
@@ -3965,7 +3982,6 @@ async def remove_hof_source(ctx, channel: discord.TextChannel):
     sources = server_config.get(gid, {}).get("hof_source_channel_ids", [])
     if str(channel.id) not in sources:
         return await ctx.send(f"❌ {channel.mention} isn't on the Hall of Fame whitelist.")
-
     sources.remove(str(channel.id))
     save_data(server_config, SERVER_CONFIG_FILE)
     note = " No channels are whitelisted now, so every channel is eligible again." if not sources else ""
@@ -3977,7 +3993,6 @@ async def list_hof_sources(ctx):
     sources = server_config.get(str(ctx.guild.id), {}).get("hof_source_channel_ids", [])
     if not sources:
         return await ctx.send("📭 No channels are whitelisted -- every channel is currently eligible for Hall of Fame.")
-
     lines = []
     for cid in sources:
         ch = ctx.guild.get_channel(int(cid))
@@ -3995,7 +4010,6 @@ async def restrict_talk(ctx, channel: discord.TextChannel):
     server_config.setdefault(gid, {}).setdefault("talk_allowed_channel_ids", [])
     if str(channel.id) in server_config[gid]["talk_allowed_channel_ids"]:
         return await ctx.send(f"❌ {channel.mention} is already whitelisted for `?talk`.")
-
     server_config[gid]["talk_allowed_channel_ids"].append(str(channel.id))
     save_data(server_config, SERVER_CONFIG_FILE)
     await ctx.send(f"✅ `?talk` is now whitelisted in {channel.mention}. Only whitelisted channels can use it from now on.")
@@ -4008,7 +4022,6 @@ async def unrestrict_talk(ctx, channel: discord.TextChannel):
     allowed = server_config.get(gid, {}).get("talk_allowed_channel_ids", [])
     if str(channel.id) not in allowed:
         return await ctx.send(f"❌ {channel.mention} isn't on the `?talk` whitelist.")
-
     allowed.remove(str(channel.id))
     save_data(server_config, SERVER_CONFIG_FILE)
     note = " No channels are whitelisted now, so `?talk` works everywhere again." if not allowed else ""
@@ -4020,7 +4033,6 @@ async def list_talk_channels(ctx):
     allowed = server_config.get(str(ctx.guild.id), {}).get("talk_allowed_channel_ids", [])
     if not allowed:
         return await ctx.send("📭 No channels are whitelisted -- `?talk` works everywhere on this server.")
-
     lines = []
     for cid in allowed:
         ch = ctx.guild.get_channel(int(cid))
@@ -4031,64 +4043,32 @@ async def list_talk_channels(ctx):
 # --------------------------------------------------------
 # 🔒 PRIVATE MEMBER CHANNELS (?createpvtchannel)
 # --------------------------------------------------------
-# Fully member-owned, invite-only channels. By design these are NOT gated by
-# Discord mod permissions at all -- only the person who ran ?createpvtchannel
-# can invite people in or delete it. Normal moderation permissions
-# (kick_members/ban_members/manage_messages/manage_guild/etc.) do NOT grant access.
-#
-# CAVEAT (a real Discord platform limit, not something any bot can override):
-# a member with the actual **Administrator** permission on this server bypasses
-# ALL channel permission overwrites and can always see every channel, private
-# or not. If you need this to be airtight even against admins, don't give
-# anyone Administrator -- there's no bot-side workaround for that.
-
-MAX_PRIVATE_CHANNELS_PER_USER = 3  # simple abuse guard so one member can't spam-create channels
+MAX_PRIVATE_CHANNELS_PER_USER = 3
 
 @bot.command(name="createpvtchannel", usage="<name>", help="Creates a private channel only you can see (plus the bot) -- not even mods.")
 @commands.bot_has_permissions(manage_channels=True, manage_roles=True)
 async def create_pvt_channel(ctx, *, name: str):
     owner_id = ctx.author.id
-
-    owned_count = sum(
-        1 for rec in private_channels.values()
-        if rec.get("guild_id") == ctx.guild.id and rec.get("owner_id") == owner_id
-    )
+    owned_count = sum(1 for rec in private_channels.values() if rec.get("guild_id") == ctx.guild.id and rec.get("owner_id") == owner_id)
     if owned_count >= MAX_PRIVATE_CHANNELS_PER_USER:
         return await ctx.send(
             f"❌ You already have {MAX_PRIVATE_CHANNELS_PER_USER} private channels on this server. "
             f"Delete one with `?deletepvtchannel` (run from inside it) before making another."
         )
-
     overwrites = {
         ctx.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        ctx.guild.me: discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, manage_channels=True,
-            manage_permissions=True, read_message_history=True,
-            embed_links=True, attach_files=True
-        ),
+        ctx.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_permissions=True, read_message_history=True, embed_links=True, attach_files=True),
         ctx.author: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
     }
-
     try:
-        channel = await ctx.guild.create_text_channel(
-            name=name,
-            overwrites=overwrites,
-            category=ctx.channel.category,
-            reason=f"Private channel created by {ctx.author} via ?createpvtchannel"
-        )
+        channel = await ctx.guild.create_text_channel(name=name, overwrites=overwrites, category=ctx.channel.category, reason=f"Private channel created by {ctx.author} via ?createpvtchannel")
     except discord.Forbidden:
         return await ctx.send("❌ I don't have permission to create channels here. I need **Manage Channels** and **Manage Roles/Permissions**.")
     except Exception as e:
         return await ctx.send(f"❌ Couldn't create the channel: {e}")
 
-    private_channels[str(channel.id)] = {
-        "guild_id": ctx.guild.id,
-        "owner_id": owner_id,
-        "view": [],
-        "type": []
-    }
+    private_channels[str(channel.id)] = {"guild_id": ctx.guild.id, "owner_id": owner_id, "view": [], "type": []}
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
-
     await ctx.send(
         f"🔒 Created {channel.mention} -- right now only you (and I) can see it. "
         f"Use `?allowin @user` inside it to let someone view it (read-only), and `?allowtype @user` to let "
@@ -4107,19 +4087,13 @@ async def allow_in_pvt_channel(ctx, member: discord.Member):
         return await ctx.send("❌ Only the person who created this channel can do that.")
     if member.id == ctx.author.id:
         return await ctx.send("❌ You already own this channel!")
-
     try:
-        await ctx.channel.set_permissions(
-            member, view_channel=True, send_messages=False, read_message_history=True,
-            reason=f"Allowed in by owner {ctx.author}"
-        )
+        await ctx.channel.set_permissions(member, view_channel=True, send_messages=False, read_message_history=True, reason=f"Allowed in by owner {ctx.author}")
     except discord.Forbidden:
         return await ctx.send("❌ I don't have permission to edit this channel's permissions.")
-
     if member.id not in record["view"]:
         record["view"].append(member.id)
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
-
     await ctx.send(f"👀 {member.mention} can now view this channel (read-only, can't type yet). Use `?allowtype @user` to let them type too.")
 
 @bot.command(name="allowtype", usage="@user", help="[Run inside your private channel] Lets a user who's already allowed in start typing.")
@@ -4129,21 +4103,15 @@ async def allow_type_pvt_channel(ctx, member: discord.Member):
         return await ctx.send("❌ This isn't a private channel created with `?createpvtchannel`.")
     if record["owner_id"] != ctx.author.id:
         return await ctx.send("❌ Only the person who created this channel can do that.")
-
     try:
-        await ctx.channel.set_permissions(
-            member, view_channel=True, send_messages=True, read_message_history=True,
-            reason=f"Allowed to type by owner {ctx.author}"
-        )
+        await ctx.channel.set_permissions(member, view_channel=True, send_messages=True, read_message_history=True, reason=f"Allowed to type by owner {ctx.author}")
     except discord.Forbidden:
         return await ctx.send("❌ I don't have permission to edit this channel's permissions.")
-
     if member.id not in record["view"]:
         record["view"].append(member.id)
     if member.id not in record["type"]:
         record["type"].append(member.id)
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
-
     await ctx.send(f"⌨️ {member.mention} can now type in this channel.")
 
 @bot.command(name="disallowin", usage="@user", help="[Run inside your private channel] Removes a user's access to your private channel entirely.")
@@ -4153,16 +4121,13 @@ async def disallow_in_pvt_channel(ctx, member: discord.Member):
         return await ctx.send("❌ This isn't a private channel created with `?createpvtchannel`.")
     if record["owner_id"] != ctx.author.id:
         return await ctx.send("❌ Only the person who created this channel can do that.")
-
     try:
         await ctx.channel.set_permissions(member, overwrite=None, reason=f"Removed by owner {ctx.author}")
     except discord.Forbidden:
         return await ctx.send("❌ I don't have permission to edit this channel's permissions.")
-
     record["view"] = [u for u in record["view"] if u != member.id]
     record["type"] = [u for u in record["type"] if u != member.id]
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
-
     await ctx.send(f"🚫 Removed {member.mention}'s access to this channel.")
 
 @bot.command(name="deletepvtchannel", help="[Run inside your private channel] Deletes your private channel.")
@@ -4172,18 +4137,14 @@ async def delete_pvt_channel(ctx):
         return await ctx.send("❌ This isn't a private channel created with `?createpvtchannel`.")
     if record["owner_id"] != ctx.author.id:
         return await ctx.send("❌ Only the person who created this channel can delete it.")
-
     channel_id = ctx.channel.id
     try:
         await ctx.channel.delete(reason=f"Private channel deleted by owner {ctx.author}")
     except discord.Forbidden:
         return await ctx.send("❌ I don't have permission to delete this channel.")
-
     private_channels.pop(str(channel_id), None)
     save_data(private_channels, PRIVATE_CHANNELS_FILE)
 
-# NEW: shared logic used by both the ?afk prefix command and the /afk slash
-# command, so the two stay in sync instead of duplicating the AFK logic.
 async def apply_afk(user_id: int, guild: Optional[discord.Guild], reason: str) -> str:
     now_iso = datetime.now(timezone.utc).isoformat()
     if guild is not None:
@@ -4191,7 +4152,6 @@ async def apply_afk(user_id: int, guild: Optional[discord.Guild], reason: str) -
         afk_users[afk_key] = {'reason': reason, 'time': now_iso}
         save_data(afk_users, AFK_FILE)
         return f"😴 You're now AFK on **{guild.name}**: **{reason}**."
-
     mutual_guilds = [g for g in bot.guilds if g.get_member(user_id)]
     if not mutual_guilds:
         return "❌ I don't share any servers with you, so there's nowhere to mark you AFK."
@@ -4208,11 +4168,6 @@ async def afk(ctx, *, reason: str = "No reason provided"):
     else:
         await ctx.author.send(message)
 
-# NEW: /afk slash command -- registered as user-installable so it can be run
-# anywhere, including in a DM between two other people, IF the bot's
-# Developer Portal has "User Install" enabled for this application. If it
-# hasn't been enabled there, this still works fine as a normal slash command
-# inside servers/the bot's own DMs -- nothing is lost either way.
 @bot.tree.command(name="afk", description="Set yourself AFK")
 @app_commands.describe(reason="Why you're AFK (optional)")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -4221,7 +4176,6 @@ async def afk_slash(interaction: discord.Interaction, reason: str = "No reason p
     message = await apply_afk(interaction.user.id, interaction.guild, reason)
     await interaction.response.send_message(message)
 
-# NEW: shared logic used by both ?av and /av.
 async def build_avatar_embed(requester_display_name: str, member) -> tuple:
     override = custom_avatars.get(str(member.id))
     if override and os.path.exists(override["path"]):
@@ -4230,7 +4184,6 @@ async def build_avatar_embed(requester_display_name: str, member) -> tuple:
         embed.set_image(url="attachment://avatar.png")
         embed.set_footer(text=f"Requested by {requester_display_name} • Custom avatar set by a moderator")
         return embed, file
-
     embed = discord.Embed(title=f"Avatar for {member.display_name}", color=discord.Color.blue())
     embed.set_image(url=member.display_avatar.url)
     embed.set_footer(text=f"Requested by {requester_display_name}")
@@ -4280,39 +4233,24 @@ async def admin_dms_info(ctx):
 async def add_custom_avatar(ctx, member: discord.Member):
     if not ctx.message.attachments:
         return await ctx.send("❌ Attach an image with this command. Usage: `?addav @user` + attach an image.")
-
     attachment = ctx.message.attachments[0]
     if not (attachment.content_type and attachment.content_type.startswith("image/")):
         return await ctx.send("❌ That attachment isn't an image.")
-
     ext = os.path.splitext(attachment.filename)[1] or ".png"
     save_path = os.path.join(CUSTOM_AVATARS_DIR, f"{member.id}{ext}")
-
-    # If they previously had an override under a different extension, clean it up
-    # so old files don't pile up on disk forever.
     old_override = custom_avatars.get(str(member.id))
     if old_override and old_override.get("path") and old_override["path"] != save_path and os.path.exists(old_override["path"]):
         try:
             os.remove(old_override["path"])
         except Exception as e:
             print(f"⚠️ Failed to remove old custom avatar file: {e}")
-
     try:
         await attachment.save(save_path)
     except Exception as e:
         return await ctx.send(f"❌ Failed to save that image: {e}")
-
-    custom_avatars[str(member.id)] = {
-        "path": save_path,
-        "set_by": ctx.author.id,
-        "set_at": datetime.now(timezone.utc).isoformat()
-    }
+    custom_avatars[str(member.id)] = {"path": save_path, "set_by": ctx.author.id, "set_at": datetime.now(timezone.utc).isoformat()}
     save_data(custom_avatars, CUSTOM_AVATARS_FILE)
-
-    await ctx.send(
-        f"✅ Custom avatar set for {member.mention}. Running `?av` on them will now show this image "
-        f"everywhere this bot is added, until a mod removes it with `?removeav @user`."
-    )
+    await ctx.send(f"✅ Custom avatar set for {member.mention}. Running `?av` on them will now show this image everywhere this bot is added, until a mod removes it with `?removeav @user`.")
     await send_mod_log(ctx.guild, "Custom Avatar Set", f"**User:** {member.mention}", ctx.author)
 
 @bot.command(name="removeav", usage="@user", help="[Mods only] Removes a user's custom avatar override, back to their real Discord avatar.")
@@ -4321,69 +4259,44 @@ async def remove_custom_avatar(ctx, member: discord.Member):
     override = custom_avatars.get(str(member.id))
     if not override:
         return await ctx.send(f"❌ {member.display_name} doesn't have a custom avatar override set.")
-
     if override.get("path") and os.path.exists(override["path"]):
         try:
             os.remove(override["path"])
         except Exception as e:
             print(f"⚠️ Failed to remove custom avatar file: {e}")
-
     custom_avatars.pop(str(member.id), None)
     save_data(custom_avatars, CUSTOM_AVATARS_FILE)
-
     await ctx.send(f"✅ Removed {member.mention}'s custom avatar override. `?av` will show their real Discord avatar again.")
     await send_mod_log(ctx.guild, "Custom Avatar Removed", f"**User:** {member.mention}", ctx.author)
 
 @bot.command(help="Shows info about a user.")
 async def userinfo(ctx, member: Optional[discord.Member]):
     member = member or ctx.author
-    
-    embed = discord.Embed(
-        title=f"User Info: {member.display_name}",
-        description=member.mention,
-        color=member.color
-    )
+    embed = discord.Embed(title=f"User Info: {member.display_name}", description=member.mention, color=member.color)
     embed.set_thumbnail(url=member.display_avatar.url)
-
     join_delta = datetime.now(timezone.utc) - member.joined_at.replace(tzinfo=timezone.utc)
     join_days = join_delta.days
-
     creation_delta = datetime.now(timezone.utc) - member.created_at.replace(tzinfo=timezone.utc)
     creation_days = creation_delta.days
-
     embed.add_field(name="ID", value=member.id, inline=False)
     embed.add_field(name="Joined Server", value=f"{member.joined_at.strftime('%Y-%m-%d')} ({join_days} days ago)", inline=False)
     embed.add_field(name="Account Created", value=f"{member.created_at.strftime('%Y-%m-%d')} ({creation_days} days ago)", inline=False)
-
     gid = str(ctx.guild.id)
     uid = str(member.id)
     record = member_history.get(gid, {}).get(uid)
-
     if record:
         if "first_joined" in record:
             first_joined_dt = datetime.fromisoformat(record["first_joined"])
-            embed.add_field(
-                name="First Joined",
-                value=first_joined_dt.strftime('%Y-%m-%d %H:%M UTC'),
-                inline=True
-            )
-
+            embed.add_field(name="First Joined", value=first_joined_dt.strftime('%Y-%m-%d %H:%M UTC'), inline=True)
         join_count = record.get("join_count", 1)
         if join_count > 1:
             embed.add_field(name="Times Joined", value=f"{join_count}", inline=True)
-
         if record.get("last_left"):
             last_left_dt = datetime.fromisoformat(record["last_left"])
-            embed.add_field(
-                name="Last Left Server",
-                value=last_left_dt.strftime('%Y-%m-%d %H:%M UTC'),
-                inline=True
-            )
-
+            embed.add_field(name="Last Left Server", value=last_left_dt.strftime('%Y-%m-%d %H:%M UTC'), inline=True)
     roles = [role.name for role in member.roles if role.name != '@everyone']
     if roles:
         embed.add_field(name=f"Roles ({len(roles)})", value=", ".join(roles), inline=False)
-    
     await ctx.send(embed=embed)
 
 @bot.command(help="Makes the bot say a message and deletes the original command.")
@@ -4420,27 +4333,20 @@ async def idle(ctx):
     await bot.change_presence(status=current_bot_status, activity=current_bot_activity)
     await ctx.send("🌙 Status changed to **Idle**.")
 
-# NEW: username(s) allowed to use ?chatsbot and ?botsetup. Kept as its own
-# set (not reusing STATUS_COMMAND_OWNERS) since these are more sensitive than
-# a status toggle -- ?chatsbot in particular exposes another user's private
-# conversation with the bot, so it's restricted to exactly one person.
 CHATSBOT_ALLOWED_USERNAMES = {"kanjuubarfiiii"}
 
 @bot.command(name="chatsbot", usage="@user", help="[Owner only] Dumps a transcript of a user's recent ?talk conversation with the bot.")
 async def chats_bot(ctx, user: discord.User):
     if ctx.author.name.lower() not in CHATSBOT_ALLOWED_USERNAMES:
         return await ctx.send("❌ You're not permitted to use this command.")
-
     history = user_chats.get(user.id)
     if not history:
         return await ctx.send(f"📭 No stored `?talk` conversation history for {user.name}.")
-
     lines = []
     for entry in history:
         speaker = "**User:**" if entry["role"] == "user" else "**Bot:**"
         lines.append(f"{speaker} {entry['content']}")
     transcript = "\n\n".join(lines)
-
     header = f"📜 **?talk transcript for {user.name}** ({user.id}) -- last {len(history)} messages:\n\n"
     await safe_send(ctx.channel, header + transcript, reply_to=ctx.message)
 
@@ -4448,63 +4354,16 @@ async def chats_bot(ctx, user: discord.User):
 async def bot_setup_guide(ctx):
     if ctx.author.name.lower() not in CHATSBOT_ALLOWED_USERNAMES:
         return await ctx.send("❌ You're not permitted to use this command.")
-
-    embed1 = discord.Embed(
-        title="🛠️ New Server Setup Checklist (1/2)",
-        description="Run these once, in the new server, right after inviting the bot with `?gl`.",
-        color=discord.Color.blurple()
-    )
-    embed1.add_field(
-        name="📌 Channels to create (or reuse existing ones)",
-        value=(
-            "• A **welcome** channel\n"
-            "• A **mod-log** channel (named exactly `mod-log` works automatically, or configure any name via `?setchannel modlog`)\n"
-            "• A **ghost-ping log** channel (mods only)\n"
-            "• A **general/leaderboard** channel\n"
-            "• A **hall of fame** channel\n"
-            "• A **birthday announcements** channel\n"
-            "• A **suggestions** channel\n"
-            "• An **eulogy** channel (optional)\n"
-            "• A **confessions** channel (optional)"
-        ),
-        inline=False
-    )
-    embed1.add_field(
-        name="⚙️ Then run `?setchannel <type> #channel` for each:",
-        value="`welcome` `modlog` `ghostlog` `leaderboard` `hallfame` `birthday` `suggestions` `eulogy` `confessions`",
-        inline=False
-    )
+    embed1 = discord.Embed(title="🛠️ New Server Setup Checklist (1/2)", description="Run these once, in the new server, right after inviting the bot with `?gl`.", color=discord.Color.blurple())
+    embed1.add_field(name="📌 Channels to create (or reuse existing ones)", value=("• A **welcome** channel\n• A **mod-log** channel (named exactly `mod-log` works automatically, or configure any name via `?setchannel modlog`)\n• A **ghost-ping log** channel (mods only)\n• A **general/leaderboard** channel\n• A **hall of fame** channel\n• A **birthday announcements** channel\n• A **suggestions** channel\n• An **eulogy** channel (optional)\n• A **confessions** channel (optional)"), inline=False)
+    embed1.add_field(name="⚙️ Then run `?setchannel <type> #channel` for each:", value="`welcome` `modlog` `ghostlog` `leaderboard` `hallfame` `birthday` `suggestions` `eulogy` `confessions`", inline=False)
     await ctx.send(embed=embed1)
-
-    embed2 = discord.Embed(
-        title="🛠️ New Server Setup Checklist (2/2)",
-        color=discord.Color.blurple()
-    )
-    embed2.add_field(
-        name="🌟 Hall of Fame (optional but recommended)",
-        value="Run `?addhofsource #general` (or wherever) to restrict which channels' messages can qualify. Skip this to allow every channel.",
-        inline=False
-    )
-    embed2.add_field(
-        name="🎭 Self-roles",
-        value="Run `?setup_roles` in whichever channel should host the role-picker menu.",
-        inline=False
-    )
-    embed2.add_field(
-        name="🗣️ ?talk restriction (optional)",
-        value="If `?talk` should only work in specific channels, run `?restricttalk #channel` for each. Skip to leave it open everywhere.",
-        inline=False
-    )
-    embed2.add_field(
-        name="🔑 Environment variables to double-check on the host",
-        value="`DISCORD_TOKEN`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `DATA_DIR` (for persistent storage across redeploys), optionally `GIPHY_API_KEY`.",
-        inline=False
-    )
-    embed2.add_field(
-        name="✅ Required bot permissions",
-        value="Covered automatically by the `?gl` invite link -- Manage Roles, Manage Channels, Manage Messages, Kick/Ban Members, Moderate Members, View Audit Log, and the usual message/embed/reaction permissions.",
-        inline=False
-    )
+    embed2 = discord.Embed(title="🛠️ New Server Setup Checklist (2/2)", color=discord.Color.blurple())
+    embed2.add_field(name="🌟 Hall of Fame (optional but recommended)", value="Run `?addhofsource #general` (or wherever) to restrict which channels' messages can qualify. Skip this to allow every channel.", inline=False)
+    embed2.add_field(name="🎭 Self-roles", value="Run `?setup_roles` in whichever channel should host the role-picker menu.", inline=False)
+    embed2.add_field(name="🗣️ ?talk restriction (optional)", value="If `?talk` should only work in specific channels, run `?restricttalk #channel` for each. Skip to leave it open everywhere.", inline=False)
+    embed2.add_field(name="🔑 Environment variables to double-check on the host", value="`DISCORD_TOKEN`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `DATA_DIR` (for persistent storage across redeploys), optionally `GIPHY_API_KEY`.", inline=False)
+    embed2.add_field(name="✅ Required bot permissions", value="Covered automatically by the `?gl` invite link -- Manage Roles, Manage Channels, Manage Messages, Kick/Ban Members, Moderate Members, View Audit Log, and the usual message/embed/reaction permissions.", inline=False)
     await ctx.send(embed=embed2)
 
 # --------------------------------------------------------
@@ -4514,9 +4373,7 @@ async def bot_setup_guide(ctx):
 @bot.command(name="setpfp", usage="<image URL, or attach a file>", help="[Admins only] Changes the bot's avatar globally (every server it's in).")
 @commands.has_permissions(administrator=True)
 async def set_bot_avatar(ctx, url: str = None):
-    """Changes the bot's avatar. Attach an image to your message, or pass a direct image URL."""
     image_bytes = None
-
     if ctx.message.attachments:
         image_bytes = await ctx.message.attachments[0].read()
     elif url:
@@ -4530,7 +4387,6 @@ async def set_bot_avatar(ctx, url: str = None):
             return await ctx.send(f"❌ Failed to fetch that image: {e}")
     else:
         return await ctx.send("❌ Attach an image, or use `?setpfp <image URL>`.")
-
     try:
         await bot.user.edit(avatar=image_bytes)
         await ctx.send("✅ Bot avatar updated! (Heads up: this changes it everywhere the bot is added, not just this server.)")
@@ -4542,17 +4398,10 @@ async def set_bot_avatar(ctx, url: str = None):
 @bot.command(name="setactivity", usage="<playing|watching|listening|competing> <text>", help="[Admins only] Changes the bot's presence activity text (e.g. 'Playing ?help').")
 @commands.has_permissions(administrator=True)
 async def set_bot_activity(ctx, activity_type: str, *, text: str):
-    """Changes what shows next to the bot's name (e.g. 'Watching the server')."""
     activity_type = activity_type.lower()
-    type_map = {
-        "playing": discord.ActivityType.playing,
-        "watching": discord.ActivityType.watching,
-        "listening": discord.ActivityType.listening,
-        "competing": discord.ActivityType.competing,
-    }
+    type_map = {"playing": discord.ActivityType.playing, "watching": discord.ActivityType.watching, "listening": discord.ActivityType.listening, "competing": discord.ActivityType.competing}
     if activity_type not in type_map:
         return await ctx.send("❌ Activity type must be one of: `playing`, `watching`, `listening`, `competing`.\nUsage: `?setactivity watching the server`")
-
     global current_bot_activity
     current_bot_activity = discord.Activity(type=type_map[activity_type], name=text)
     await bot.change_presence(status=current_bot_status, activity=current_bot_activity)
@@ -4561,19 +4410,13 @@ async def set_bot_activity(ctx, activity_type: str, *, text: str):
 @bot.command(name="setabout", usage="<text>", help="[Admins only] Changes the bot's 'About Me' description shown on its profile.")
 @commands.has_permissions(administrator=True)
 async def set_bot_about(ctx, *, text: str):
-    """Updates the bot's About Me / description field globally, via Discord's application API."""
     if len(text) > 400:
         return await ctx.send(f"❌ Discord limits the About Me description to 400 characters (yours is {len(text)}).")
-
     try:
         async with bot.http_session.patch(
             "https://discord.com/api/v10/applications/@me",
-            headers={
-                "Authorization": f"Bot {os.getenv('DISCORD_TOKEN')}",
-                "Content-Type": "application/json",
-            },
-            json={"description": text},
-            timeout=aiohttp.ClientTimeout(total=15),
+            headers={"Authorization": f"Bot {os.getenv('DISCORD_TOKEN')}", "Content-Type": "application/json"},
+            json={"description": text}, timeout=aiohttp.ClientTimeout(total=15),
         ) as resp:
             if resp.status == 200:
                 await ctx.send("✅ Bot's About Me description updated! (This is also global -- shows on its profile everywhere.)")
@@ -4586,13 +4429,7 @@ async def set_bot_about(ctx, *, text: str):
 @bot.command(name="afkclear")
 @commands.has_permissions(manage_messages=True)
 async def afk_clear(ctx, member: discord.Member):
-    # BUG FIX: this used to load_data() a fresh local copy from disk, clear
-    # from THAT, and save -- leaving the shared in-memory afk_users dict
-    # stale until the next restart (so the "welcome back" logic and mention
-    # check kept treating them as AFK anyway). Now it mutates the actual
-    # shared dict, and is scoped to this server only (see afk_key elsewhere).
     afk_key = f"{ctx.guild.id}_{member.id}"
-
     if afk_key in afk_users:
         del afk_users[afk_key]
         save_data(afk_users, AFK_FILE)
@@ -4600,15 +4437,13 @@ async def afk_clear(ctx, member: discord.Member):
         await send_mod_log(ctx.guild, "AFK Force-Cleared", f"**User:** {member.mention}", ctx.author)
     else:
         await ctx.send(f"❌ {member.display_name} is not currently AFK.")
-        
+
 #------Banner------
 
 @bot.command(name="banner", help="Get a user's profile banner.")
 async def banner(ctx, member: discord.Member = None):
     member = member or ctx.author
-    
     user = await bot.fetch_user(member.id)
-    
     if user.banner:
         banner_url = user.banner.url
         embed = discord.Embed(title=f"🖼️ {member.display_name}'s Banner", color=member.color)
@@ -4628,30 +4463,22 @@ async def schedule(ctx, movie: str, date: str, time: str):
     try:
         scheduled_datetime_naive = datetime.strptime(f"{date} {time}", "%m/%d/%Y %H:%M")
         ist_tz = timezone(timedelta(hours=5, minutes=30))
-        scheduled_datetime_aware = scheduled_datetime_naive.replace(tzinfo=ist_tz) 
+        scheduled_datetime_aware = scheduled_datetime_naive.replace(tzinfo=ist_tz)
         scheduled_utc = scheduled_datetime_aware.astimezone(timezone.utc)
         now_aware = datetime.now(timezone.utc)
         delay = (scheduled_utc - now_aware).total_seconds()
-        
         if delay <= 0:
             await ctx.send("The scheduled time is in the past. Please choose a future time.")
             return
-        
         td = scheduled_utc - now_aware
         total_minutes = td.seconds // 60
         hours = total_minutes // 60
         minutes = total_minutes % 60
-
         await ctx.send(f"✅ Scheduled movie announcement for **'{movie}'** on **{date} at {time} IST** (in about {hours} hours and {minutes} minutes).")
-        await send_mod_log(ctx.guild, "Movie Scheduled", 
-                           f"{ctx.author.mention} scheduled '{movie}' for {date} {time} IST.", 
-                           ctx.author)
-                            
+        await send_mod_log(ctx.guild, "Movie Scheduled", f"{ctx.author.mention} scheduled '{movie}' for {date} {time} IST.", ctx.author)
         await asyncio.sleep(delay)
-        
         channel = ctx.channel
         await channel.send(f"@everyone 🍿 **Movie Time!** 🎬 **'{movie}'** is starting now! Grab your popcorn!")
-        
     except ValueError:
         await ctx.send("⚠️ Invalid date or time format. Use **MM/DD/YYYY** for date and **HH:MM** for time (24-hour, e.g., 21:30).")
 
@@ -4664,21 +4491,16 @@ last_droll_time = {}
 async def dice_roll(ctx, count: int, number_range: str):
     if count < 1 or count > 20:
         return await ctx.send("❌ Count must be between 1 and 20.")
-
     try:
         low_str, high_str = number_range.split("-")
         low, high = int(low_str), int(high_str)
     except ValueError:
         return await ctx.send('❌ Range must look like `1-10`. Usage: `?droll 4 1-10`')
-
     if low >= high:
         return await ctx.send("❌ The first number in the range must be smaller than the second.")
-
     rolled = [random.randint(low, high) for _ in range(count)]
     rolled_strs = {str(n) for n in rolled}
-
     search_after = last_droll_time.get(ctx.channel.id)
-
     async with ctx.typing():
         matches = []
         async for m in ctx.channel.history(limit=500, after=search_after):
@@ -4686,26 +4508,14 @@ async def dice_roll(ctx, count: int, number_range: str):
                 continue
             if m.content.strip() in rolled_strs:
                 matches.append(m)
-
     last_droll_time[ctx.channel.id] = ctx.message.created_at
-
-    embed = discord.Embed(
-        title=f"🎲 Rolled {count} number{'s' if count != 1 else ''} ({low}-{high})",
-        description=f"**Results:** {', '.join(str(n) for n in rolled)}",
-        color=discord.Color.purple()
-    )
-
+    embed = discord.Embed(title=f"🎲 Rolled {count} number{'s' if count != 1 else ''} ({low}-{high})", description=f"**Results:** {', '.join(str(n) for n in rolled)}", color=discord.Color.purple())
     if matches:
         matches.sort(key=lambda m: m.created_at)
         winner_msg = matches[0]
-        embed.add_field(
-            name="🏆 Winner",
-            value=f"{winner_msg.author.mention} called **{winner_msg.content.strip()}** first! [Jump]({winner_msg.jump_url})",
-            inline=False
-        )
+        embed.add_field(name="🏆 Winner", value=f"{winner_msg.author.mention} called **{winner_msg.content.strip()}** first! [Jump]({winner_msg.jump_url})", inline=False)
     else:
         embed.add_field(name="🏆 Winner", value="No one called any of these numbers since the last roll in this channel!", inline=False)
-
     await ctx.send(embed=embed)
 
 @bot.command(usage='"<question>" <option1> <option2> ...', help='Creates a reaction poll. Usage: ?poll "question" option1 option2 ...')
@@ -4714,11 +4524,9 @@ async def poll(ctx, question: str, *options: str):
         return await ctx.send('❌ Provide at least 2 options. Usage: `?poll "question" option1 option2 ...`')
     if len(options) > 10:
         return await ctx.send("❌ Max 10 options allowed.")
-
     description = "\n".join(f"{NUMBER_EMOJIS[i]} {opt}" for i, opt in enumerate(options))
     embed = discord.Embed(title=f"📊 {question}", description=description, color=discord.Color.blurple())
     embed.set_footer(text=f"Poll by {ctx.author.display_name} -- react below to vote!")
-
     msg = await ctx.send(embed=embed)
     for i in range(len(options)):
         try:
@@ -4730,16 +4538,9 @@ async def poll(ctx, question: str, *options: str):
 @bot.command(help="Submit a suggestion for the server. Usage: ?suggest <your idea>")
 async def suggest(ctx, *, idea: str):
     channel = get_configured_channel(ctx.guild, "suggestion_channel_id") or ctx.channel
-
-    embed = discord.Embed(
-        title="💡 New Suggestion",
-        description=idea,
-        color=discord.Color.blue(),
-        timestamp=datetime.now(timezone.utc)
-    )
+    embed = discord.Embed(title="💡 New Suggestion", description=idea, color=discord.Color.blue(), timestamp=datetime.now(timezone.utc))
     embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
     embed.set_footer(text=f"Submitted by {ctx.author.id}")
-
     try:
         msg = await channel.send(embed=embed)
         await msg.add_reaction("👍")
@@ -4758,7 +4559,6 @@ async def talk(ctx, *, query):
     Tip: just reply directly to the bot's answer to keep chatting without retyping ?talk."""
     if ctx.guild and not is_talk_allowed_in_channel(ctx.guild, ctx.channel.id):
         return await ctx.send("❌ `?talk` isn't allowed in this channel. Check `?listtalkchannels` for where it's permitted.")
-
     async with ctx.typing():
         response = await asyncio.to_thread(get_groq_chat_response, ctx.author.id, query)
         sent_messages = await safe_send(ctx.channel, response, reply_to=ctx.message)
@@ -4790,8 +4590,6 @@ RATE_PROMPT = (
 )
 
 async def build_rate_response(invoker_id: int, member) -> tuple:
-    """Returns (embed, error_message) -- exactly one is non-None. Shared by
-    ?rate and /rate so the daily limit is enforced identically either way."""
     invoker_str = str(invoker_id)
     last_used_str = rate_usage.get(invoker_str)
     if last_used_str:
@@ -4802,28 +4600,20 @@ async def build_rate_response(invoker_id: int, member) -> tuple:
             hours, remainder = divmod(int(remaining.total_seconds()), 3600)
             minutes = remainder // 60
             return None, f"⏳ You can only use `?rate`/`/rate` once per day. Try again in **{hours}h {minutes}m**."
-
     try:
         avatar_asset = member.display_avatar.with_size(512).with_format("png")
         avatar_bytes = await avatar_asset.read()
     except Exception as e:
         print(f"🚨 Failed to fetch avatar for rate: {e}")
         return None, "❌ Couldn't fetch that user's avatar."
-
     try:
         response = await asyncio.to_thread(get_gemini_vision_text, avatar_bytes, "image/png", RATE_PROMPT, 0.5)
     except Exception as e:
         print(f"🚨 Gemini vision error in rate: {e}")
         return None, "❌ Sorry, the rating service is temporarily unavailable. Try again in a bit."
-
     rate_usage[invoker_str] = datetime.now(timezone.utc).isoformat()
     save_data(rate_usage, RATE_USAGE_FILE)
-
-    embed = discord.Embed(
-        title=f"🖼️ Avatar Rating: {member.name}",
-        description=truncate_text(response, 4000),
-        color=0xFFD700
-    )
+    embed = discord.Embed(title=f"🖼️ Avatar Rating: {member.name}", description=truncate_text(response, 4000), color=0xFFD700)
     embed.set_thumbnail(url=member.display_avatar.url)
     return embed, None
 
@@ -4854,10 +4644,8 @@ async def vibecheck(ctx):
     async with ctx.typing():
         messages = [m async for m in ctx.channel.history(limit=50) if not m.author.bot and m.content.strip()]
         messages.reverse()
-
         if len(messages) < 5:
             return await ctx.send("📉 Not enough recent chat activity to vibe check yet -- get talking!")
-
         transcript = "\n".join(f"{m.author.display_name}: {m.content}" for m in messages[-40:])
         prompt = (
             "Here's a recent chat transcript from a Discord server:\n\n"
@@ -4870,10 +4658,8 @@ async def vibecheck(ctx):
         except Exception as e:
             print(f"🚨 Vibecheck error: {e}")
             return await ctx.send("❌ Couldn't generate a vibe check right now.")
-
         def build_embed(text):
             return discord.Embed(title="📊 Vibe Check", description=text, color=discord.Color.purple())
-
         view = LanguageToggleView(prompt, build_embed)
         sent = await ctx.send(embed=build_embed(response), view=view)
         view.message = sent
@@ -4893,12 +4679,10 @@ async def roast(ctx, member: discord.Member = None):
     except Exception as e:
         print(f"🚨 Roast error: {e}")
         return await ctx.send("❌ Couldn't cook up a roast right now.")
-
     def build_embed(text):
         embed = discord.Embed(title=f"🔥 Roasting {member.display_name}", description=text, color=discord.Color.orange())
         embed.set_thumbnail(url=member.display_avatar.url)
         return embed
-
     view = LanguageToggleView(prompt, build_embed)
     sent = await ctx.send(embed=build_embed(response), view=view)
     view.message = sent
@@ -4908,18 +4692,14 @@ async def wrapped(ctx, member: discord.Member = None):
     member = member or ctx.author
     gid = str(ctx.guild.id)
     uid = str(member.id)
-
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     counts = message_counts.get(gid, {})
     sorted_counts = sorted(counts.items(), key=lambda x: x[1], reverse=True)
     rank = next((i + 1 for i, (u, c) in enumerate(sorted_counts) if u == uid), None)
-
     record = member_history.get(gid, {}).get(uid, {})
     first_joined = record.get("first_joined")
     join_count = record.get("join_count", 1)
-
     account_age_days = (datetime.now(timezone.utc) - member.created_at.replace(tzinfo=timezone.utc)).days
-
     context = _birthday_context(member, ctx.guild)
     prompt = (
         f"Write a fun, punchy one-line 'Spotify Wrapped'-style headline (max 15 words) for this "
@@ -4929,13 +4709,8 @@ async def wrapped(ctx, member: discord.Member = None):
         headline = await asyncio.to_thread(get_groq_text, prompt)
     except Exception:
         headline = f"{member.display_name}'s server story continues..."
-
     def build_embed(text):
-        embed = discord.Embed(
-            title=f"🎁 {member.display_name} Wrapped",
-            description=f"*{text}*",
-            color=discord.Color.magenta()
-        )
+        embed = discord.Embed(title=f"🎁 {member.display_name} Wrapped", description=f"*{text}*", color=discord.Color.magenta())
         embed.add_field(name="💬 Messages This Week", value=str(msg_count), inline=True)
         embed.add_field(name="🏆 Server Rank", value=f"#{rank}" if rank else "Unranked", inline=True)
         embed.add_field(name="🔁 Times Joined", value=str(join_count), inline=True)
@@ -4943,7 +4718,6 @@ async def wrapped(ctx, member: discord.Member = None):
         embed.set_thumbnail(url=member.display_avatar.url)
         embed.set_footer(text="Note: message stats reset weekly, so this reflects the current week only.")
         return embed
-
     view = LanguageToggleView(prompt, build_embed)
     sent = await ctx.send(embed=build_embed(headline.strip()), view=view)
     view.message = sent
@@ -4952,14 +4726,11 @@ async def wrapped(ctx, member: discord.Member = None):
 async def tldr(ctx, minutes: int = 60):
     if minutes < 1 or minutes > 720:
         return await ctx.send("❌ Please pick a time window between 1 and 720 minutes.")
-
     async with ctx.typing():
         since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
         messages = [m async for m in ctx.channel.history(after=since, limit=300) if not m.author.bot and m.content.strip()]
-
         if len(messages) < 3:
             return await ctx.send(f"📭 Not much happened in the last {minutes} minutes to summarize.")
-
         transcript = "\n".join(f"{m.author.display_name}: {m.content}" for m in messages)
         prompt = (
             f"Summarize this Discord chat transcript from the last {minutes} minutes into a short TL;DR "
@@ -4971,50 +4742,35 @@ async def tldr(ctx, minutes: int = 60):
         except Exception as e:
             print(f"🚨 TLDR error: {e}")
             return await ctx.send("❌ Couldn't generate a summary right now.")
-
         def build_embed(text):
             return discord.Embed(title=f"📋 TL;DR -- Last {minutes} Minutes", description=text, color=discord.Color.teal())
-
         view = LanguageToggleView(prompt, build_embed)
         sent = await ctx.send(embed=build_embed(response), view=view)
         view.message = sent
 
 @bot.command(name="onthisday", help="Resurfaces a random message sent on this exact day in a previous year, in this channel.")
 async def on_this_day(ctx):
-    """Searches this channel's history for messages sent on today's calendar day
-    in previous years (checks up to 5 years back) and reposts a random one."""
     async with ctx.typing():
         now = datetime.now(timezone.utc)
         matches = []
-
         for years_back in range(1, 6):
             try:
                 target_date = now.replace(year=now.year - years_back)
             except ValueError:
                 continue
-
             start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
             end = start + timedelta(days=1)
-
             try:
                 async for m in ctx.channel.history(after=start, before=end, limit=200):
                     if not m.author.bot and m.content.strip():
                         matches.append(m)
             except Exception as e:
                 print(f"⚠️ onthisday history fetch failed for {years_back} years back: {e}")
-
         if not matches:
             return await ctx.send("📭 Nothing on record for this exact day in previous years -- yet!")
-
         chosen = random.choice(matches)
         years_ago = now.year - chosen.created_at.year
-
-        embed = discord.Embed(
-            title=f"📅 On This Day ({years_ago} year{'s' if years_ago != 1 else ''} ago)",
-            description=chosen.content,
-            color=discord.Color.blue(),
-            timestamp=chosen.created_at
-        )
+        embed = discord.Embed(title=f"📅 On This Day ({years_ago} year{'s' if years_ago != 1 else ''} ago)", description=chosen.content, color=discord.Color.blue(), timestamp=chosen.created_at)
         embed.set_author(name=chosen.author.display_name, icon_url=chosen.author.display_avatar.url)
         embed.add_field(name="Jump to Message", value=f"[Click Here]({chosen.jump_url})", inline=False)
         await ctx.send(embed=embed)
@@ -5025,7 +4781,6 @@ async def servermood(ctx):
     state = server_mood.get(gid, {"score": 0.0})
     score = state["score"]
     label = mood_label_for_score(score)
-
     prompt = (
         f"A Discord server's current 'mood' is measured at {label} (internal energy score {score:.2f} "
         f"on a scale from -1 quiet to +1 chaotic). Write one short, fun sentence describing this vibe "
@@ -5035,32 +4790,23 @@ async def servermood(ctx):
         flavor = await asyncio.to_thread(get_groq_text, prompt)
     except Exception:
         flavor = "The vibes are... immeasurable today."
-
     bar_position = int((score + 1) / 2 * 10)
     bar = "".join("🟪" if i == bar_position else "⬜" for i in range(11))
-
-    embed = discord.Embed(
-        title=f"🎭 Server Mood: {label.split()[0].capitalize()} {label.split()[-1]}",
-        description=f"{bar}\n\n*{flavor}*",
-        color=discord.Color.dark_magenta()
-    )
+    embed = discord.Embed(title=f"🎭 Server Mood: {label.split()[0].capitalize()} {label.split()[-1]}", description=f"{bar}\n\n*{flavor}*", color=discord.Color.dark_magenta())
     await ctx.send(embed=embed)
 
 @bot.command(help="AI-generated 'character arc' narrative of a user's time in the server, based on real activity.")
 async def evolution(ctx, member: discord.Member = None):
     member = member or ctx.author
     gid, uid = str(ctx.guild.id), str(member.id)
-
     record = member_history.get(gid, {}).get(uid, {})
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     reps = reputation.get(uid, 0)
     badges = get_earned_badges(member, ctx.guild)
     is_married = uid in get_guild_marriages(ctx.guild.id)
     times_married = get_guild_marriage_stats(ctx.guild.id).get(uid, 0)
-
     first_joined = record.get("first_joined", "unknown")
     join_count = record.get("join_count", 1)
-
     context = (
         f"First joined: {first_joined}\n"
         f"Times rejoined: {join_count}\n"
@@ -5070,7 +4816,6 @@ async def evolution(ctx, member: discord.Member = None):
         f"Currently married: {'yes' if is_married else 'no'}\n"
         f"Total times married: {times_married}\n"
     )
-
     prompt = (
         f"Write a short, dramatic 'character arc' narrative (4-6 sentences) for a Discord user named "
         f"{member.display_name}, framed like a movie synopsis, based on this real data about them:\n{context}\n"
@@ -5083,12 +4828,10 @@ async def evolution(ctx, member: discord.Member = None):
         except Exception as e:
             print(f"⚠️ Evolution generation failed: {e}")
             narrative = "Their story is still being written..."
-
     def build_embed(text):
         embed = discord.Embed(title=f"🎬 The Evolution of {member.display_name}", description=text, color=discord.Color.dark_gold())
         embed.set_thumbnail(url=member.display_avatar.url)
         return embed
-
     view = LanguageToggleView(prompt, build_embed)
     sent = await ctx.send(embed=build_embed(narrative), view=view)
     view.message = sent
@@ -5097,16 +4840,13 @@ async def evolution(ctx, member: discord.Member = None):
 async def serverlore(ctx):
     guild = ctx.guild
     gid = str(guild.id)
-
     counts = message_counts.get(gid, {})
     top_user_id, top_count = max(counts.items(), key=lambda x: x[1], default=(None, 0))
     top_member = guild.get_member(int(top_user_id)) if top_user_id else None
-
     total_warnings = sum(len(w) for w in warnings_data.get(gid, {}).values())
     total_marriages_ever = sum(marriage_stats.get(gid, {}).values())
     total_memories_saved = len(memory_bank.get(gid, []))
     total_triggers = len(triggers.get(gid, {}))
-
     earliest_message_note = "lost to time"
     channel = get_configured_channel(guild, "leaderboard_channel_id", LEADERBOARD_CHANNEL_ID, LEADERBOARD_CHANNEL_NAME)
     if channel:
@@ -5115,7 +4855,6 @@ async def serverlore(ctx):
                 earliest_message_note = f'"{m.content[:80]}" -- {m.author.display_name}' if m.content else f"an attachment from {m.author.display_name}"
         except Exception:
             pass
-
     context = (
         f"Server name: {guild.name}\n"
         f"Server created: {guild.created_at.strftime('%Y-%m-%d')}\n"
@@ -5127,7 +4866,6 @@ async def serverlore(ctx):
         f"Custom triggers configured: {total_triggers}\n"
         f"Earliest known message on record: {earliest_message_note}\n"
     )
-
     prompt = (
         f"Write a fake, funny 'wiki page' / mockumentary-style history writeup of this Discord server, "
         f"based on these REAL stats:\n{context}\n"
@@ -5140,13 +4878,11 @@ async def serverlore(ctx):
         except Exception as e:
             print(f"⚠️ Serverlore generation failed: {e}")
             lore = "This server's history is shrouded in mystery..."
-
     def build_embed(text):
         embed = discord.Embed(title=f"📜 The Chronicles of {guild.name}", description=text, color=discord.Color.dark_teal())
         if guild.icon:
             embed.set_thumbnail(url=guild.icon.url)
         return embed
-
     view = LanguageToggleView(prompt, build_embed)
     sent = await ctx.send(embed=build_embed(lore), view=view)
     view.message = sent
@@ -5155,37 +4891,27 @@ async def serverlore(ctx):
 async def card(ctx, member: discord.Member = None):
     member = member or ctx.author
     gid, uid = str(ctx.guild.id), str(member.id)
-
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     reps = reputation.get(uid, 0)
     badges = get_earned_badges(member, ctx.guild)
-
     tiers = [(5, "🌟 LEGENDARY"), (3, "💎 EPIC"), (1, "🔷 RARE"), (0, "⚪ COMMON")]
     tier = next(label for count, label in tiers if len(badges) >= count)
-
     async with ctx.typing():
         art_bytes = await get_birthday_image_bytes(
             f"A stylized fantasy trading card background/portrait frame, vibrant colors, "
             f"digital art style, no readable text, themed around the concept of '{tier.split()[-1].lower()}' rarity."
         )
-
-    embed = discord.Embed(
-        title=f"🃏 {member.display_name}",
-        description=f"**{tier}**",
-        color=discord.Color.random()
-    )
+    embed = discord.Embed(title=f"🃏 {member.display_name}", description=f"**{tier}**", color=discord.Color.random())
     embed.add_field(name="💬 Messages", value=str(msg_count), inline=True)
     embed.add_field(name="⭐ Reputation", value=str(reps), inline=True)
     embed.add_field(name="🏅 Badges", value=str(len(badges)), inline=True)
     if badges:
         embed.add_field(name="Earned", value=" ".join(b[0] for b in badges), inline=False)
-
     image_file = None
     if art_bytes:
         image_file = discord.File(io.BytesIO(art_bytes), filename="card_art.png")
         embed.set_image(url="attachment://card_art.png")
     embed.set_thumbnail(url=member.display_avatar.url)
-
     if image_file:
         await ctx.send(embed=embed, file=image_file)
     else:
@@ -5197,11 +4923,9 @@ async def court(ctx, member: discord.Member = None):
         return await ctx.send("❌ Usage: `?court @user`")
     if member.bot:
         return await ctx.send("❌ Can't put a bot on trial.")
-
     gid, uid = str(ctx.guild.id), str(member.id)
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     badges = get_earned_badges(member, ctx.guild)
-
     prompt = (
         f"Invent a short, funny, harmless mock 'court charge' (1-2 sentences) against a Discord user "
         f"based on this context: they've sent {msg_count} messages this week and have these badges: "
@@ -5212,7 +4936,6 @@ async def court(ctx, member: discord.Member = None):
         charge = await asyncio.to_thread(get_groq_text, prompt)
     except Exception:
         charge = "Being suspiciously active in this server."
-
     embed = discord.Embed(
         title="⚖️ COURT IS NOW IN SESSION",
         description=f"**{member.mention} stands accused of:**\n*{charge}*\n\nVote below! 👍 Innocent  •  👎 Guilty\n(60 seconds)",
@@ -5222,9 +4945,7 @@ async def court(ctx, member: discord.Member = None):
     msg = await ctx.send(embed=embed)
     await msg.add_reaction("👍")
     await msg.add_reaction("👎")
-
     await asyncio.sleep(60)
-
     msg = await ctx.channel.fetch_message(msg.id)
     innocent_votes, guilty_votes = 0, 0
     for reaction in msg.reactions:
@@ -5232,28 +4953,17 @@ async def court(ctx, member: discord.Member = None):
             innocent_votes = reaction.count - 1
         elif str(reaction.emoji) == "👎":
             guilty_votes = reaction.count - 1
-
     if guilty_votes > innocent_votes:
-        verdict_prompt = (
-            f"Write a short, dramatic, funny 'GUILTY' verdict announcement (2 sentences) for a mock "
-            f"Discord trial. Output only the verdict."
-        )
+        verdict_prompt = "Write a short, dramatic, funny 'GUILTY' verdict announcement (2 sentences) for a mock Discord trial. Output only the verdict."
         try:
             verdict_text = await asyncio.to_thread(get_groq_text, verdict_prompt)
         except Exception:
             verdict_text = "The court has spoken. Guilty as charged!"
-
-        role = await assign_temp_role(
-            ctx.guild, member, "🔨 Convicted", 60 * 60, color=discord.Color.dark_grey(),
-            reason="Lost a ?court trial"
-        )
+        role = await assign_temp_role(ctx.guild, member, "🔨 Convicted", 60 * 60, color=discord.Color.dark_grey(), reason="Lost a ?court trial")
         role_note = f"\n\n{member.mention} has been given the **Convicted** role for 1 hour." if role else ""
         await ctx.send(f"⚖️ **VERDICT: GUILTY** ({guilty_votes} vs {innocent_votes})\n*{verdict_text}*{role_note}")
     else:
-        verdict_prompt = (
-            "Write a short, dramatic, funny 'NOT GUILTY' verdict announcement (2 sentences) for a mock "
-            "Discord trial. Output only the verdict."
-        )
+        verdict_prompt = "Write a short, dramatic, funny 'NOT GUILTY' verdict announcement (2 sentences) for a mock Discord trial. Output only the verdict."
         try:
             verdict_text = await asyncio.to_thread(get_groq_text, verdict_prompt)
         except Exception:
@@ -5264,11 +4974,9 @@ async def court(ctx, member: discord.Member = None):
 async def globalrep(ctx, member: discord.Member = None):
     member = member or ctx.author
     uid = str(member.id)
-
     total_messages = 0
     shared_guilds = 0
     all_badges = set()
-
     for guild in bot.guilds:
         g_member = guild.get_member(member.id)
         if not g_member:
@@ -5277,9 +4985,7 @@ async def globalrep(ctx, member: discord.Member = None):
         total_messages += message_counts.get(str(guild.id), {}).get(uid, 0)
         for emoji, desc in get_earned_badges(g_member, guild):
             all_badges.add((emoji, desc))
-
     reps = reputation.get(uid, 0)
-
     embed = discord.Embed(
         title=f"🌐 {member.display_name}'s Global Passport",
         description=f"Aggregated across **{shared_guilds}** server{'s' if shared_guilds != 1 else ''} shared with this bot.",
@@ -5292,7 +4998,6 @@ async def globalrep(ctx, member: discord.Member = None):
     embed.set_thumbnail(url=member.display_avatar.url)
     await ctx.send(embed=embed)
 
-
 # --------------------------------------------------------
 # 🏆 SERVER AWARDS SHOW
 # --------------------------------------------------------
@@ -5300,24 +5005,19 @@ async def globalrep(ctx, member: discord.Member = None):
 async def awards_show(ctx):
     guild = ctx.guild
     gid = str(guild.id)
-
     counts = message_counts.get(gid, {})
     top_chatter_id = max(counts, key=counts.get, default=None) if counts else None
-
     vc_totals = defaultdict(float)
     for pair_key, seconds in voice_time_together.get(gid, {}).items():
         a, b = pair_key.split("-")
         vc_totals[a] += seconds
         vc_totals[b] += seconds
     top_vc_id = max(vc_totals, key=vc_totals.get, default=None) if vc_totals else None
-
     guild_marriage_stats = get_guild_marriage_stats(guild.id)
     marriage_candidates = {uid: c for uid, c in guild_marriage_stats.items() if guild.get_member(int(uid))}
     most_married_id = max(marriage_candidates, key=marriage_candidates.get, default=None) if marriage_candidates else None
-
     rep_candidates = {uid: r for uid, r in reputation.items() if guild.get_member(int(uid))}
     top_rep_id = max(rep_candidates, key=rep_candidates.get, default=None) if rep_candidates else None
-
     categories = []
     if top_chatter_id:
         m = guild.get_member(int(top_chatter_id))
@@ -5331,10 +5031,8 @@ async def awards_show(ctx):
     if top_rep_id:
         m = guild.get_member(int(top_rep_id))
         if m: categories.append(("⭐ Most Respected", m, f"{rep_candidates[top_rep_id]} reputation points"))
-
     if not categories:
         return await ctx.send("📭 Not enough server activity yet to hand out awards.")
-
     async with ctx.typing():
         embed = discord.Embed(title=f"🏆 The {guild.name} Awards", color=discord.Color.gold())
         for title, member, stat in categories:
@@ -5351,7 +5049,7 @@ async def awards_show(ctx):
 # --------------------------------------------------------
 # 🎭 IMPERSONATOR
 # --------------------------------------------------------
-active_impersonations = {}  # { channel_id: {"target_id": int, "guessed": bool} } -- in-memory, doesn't need to survive a restart
+active_impersonations = {}
 
 @bot.command(name="impersonate", help="AI mimics a random active member's writing style -- guess who it is!")
 async def impersonate_game(ctx):
@@ -5363,18 +5061,10 @@ async def impersonate_game(ctx):
         candidates = {uid: msgs for uid, msgs in by_author.items() if len(msgs) >= 5}
         if not candidates:
             return await ctx.send("📭 Not enough recent chat history here to impersonate anyone yet.")
-
         target_id = random.choice(list(candidates.keys()))
         target_member = ctx.guild.get_member(target_id)
         if not target_member:
             return await ctx.send("📭 Couldn't find a valid target, try again.")
-
-        # NEW: samples are already scoped to ONLY this user's own messages
-        # (by_author groups strictly by m.author.id above) -- if the fake
-        # message ever feels unrelated to them, that was a prompt/output
-        # quality issue, not a data-leak issue. Tightened below to keep the
-        # AI grounded in their actual topics/words instead of inventing
-        # something generic.
         samples = " | ".join(candidates[target_id][-20:])[:1200]
         prompt = (
             f"Here are real messages actually sent by ONE specific Discord user (and only this user):\n{samples}\n\n"
@@ -5391,7 +5081,6 @@ async def impersonate_game(ctx):
         except Exception as e:
             print(f"🚨 Impersonate error: {e}")
             return await ctx.send("❌ Couldn't generate an impersonation right now.")
-
     embed = discord.Embed(
         title="🎭 Who said this?",
         description=f"*{truncate_text(fake_message.strip(), 500)}*\n\nGuess who's being impersonated! Reply with `?guessimpersonate @user`",
@@ -5405,7 +5094,6 @@ async def guess_impersonate(ctx, member: discord.Member):
     game = active_impersonations.get(ctx.channel.id)
     if not game or game.get("guessed"):
         return await ctx.send("📭 No active impersonation round in this channel. Start one with `?impersonate`.")
-
     if member.id == game["target_id"]:
         game["guessed"] = True
         await ctx.send(f"🎉 Correct! {ctx.author.mention} guessed it was **{member.display_name}**!")
@@ -5416,7 +5104,7 @@ async def guess_impersonate(ctx, member: discord.Member):
 # 🔮 SERVER HOROSCOPE
 # --------------------------------------------------------
 ZODIAC_SIGNS = ["Aries", "Taurus", "Gemini", "Cancer", "Leo", "Virgo", "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces"]
-horoscope_cache = {}  # { (guild_id, sign, date_str): text } -- so re-running the same day gives a consistent answer without re-calling the AI
+horoscope_cache = {}
 
 @bot.command(name="horoscope", usage="[sign]", help="Daily AI horoscope themed around this server. Pick a zodiac sign, or get a random one.")
 async def horoscope(ctx, *, sign: str = None):
@@ -5426,10 +5114,8 @@ async def horoscope(ctx, *, sign: str = None):
             return await ctx.send(f"❌ Not a real zodiac sign. Pick from: {', '.join(ZODIAC_SIGNS)}")
     else:
         sign = random.choice(ZODIAC_SIGNS)
-
     today_str = datetime.now(IST_TIMEZONE).strftime("%Y-%m-%d")
     cache_key = (ctx.guild.id, sign, today_str)
-
     if cache_key in horoscope_cache:
         text = horoscope_cache[cache_key]
     else:
@@ -5446,7 +5132,6 @@ async def horoscope(ctx, *, sign: str = None):
             except Exception as e:
                 print(f"🚨 Horoscope error: {e}")
                 return await ctx.send("❌ Couldn't read the stars right now, try again in a bit.")
-
     embed = discord.Embed(title=f"🔮 {sign} -- Today's Server Horoscope", description=text, color=discord.Color.purple())
     await ctx.send(embed=embed)
 
@@ -5464,12 +5149,10 @@ TAROT_CARDS = [
 async def tarot_reading(ctx, member: discord.Member = None):
     member = member or ctx.author
     gid, uid = str(ctx.guild.id), str(member.id)
-
     cards = random.sample(TAROT_CARDS, 3)
     badges = get_earned_badges(member, ctx.guild)
     msg_count = message_counts.get(gid, {}).get(uid, 0)
     is_married = uid in get_guild_marriages(ctx.guild.id)
-
     context = (
         f"Cards drawn: {', '.join(cards)}\n"
         f"Messages this week: {msg_count}\n"
@@ -5488,7 +5171,6 @@ async def tarot_reading(ctx, member: discord.Member = None):
         except Exception as e:
             print(f"🚨 Tarot error: {e}")
             return await ctx.send("❌ The cards are unclear right now, try again in a bit.")
-
     embed = discord.Embed(
         title=f"🃏 {member.display_name}'s Tarot Reading",
         description=f"**Cards:** {', '.join(cards)}\n\n{truncate_text(reading.strip(), 1500)}",
@@ -5504,7 +5186,6 @@ async def tarot_reading(ctx, member: discord.Member = None):
 async def roast_battle(ctx, user1: discord.Member, user2: discord.Member):
     if user1.id == user2.id:
         return await ctx.send("❌ Need two different people to battle.")
-
     async with ctx.typing():
         context1 = _birthday_context(user1, ctx.guild)
         context2 = _birthday_context(user2, ctx.guild)
@@ -5520,7 +5201,6 @@ async def roast_battle(ctx, user1: discord.Member, user2: discord.Member):
         except Exception as e:
             print(f"🚨 Roast battle error: {e}")
             return await ctx.send("❌ Couldn't start the battle right now.")
-
     embed = discord.Embed(
         title=f"🔥 Roast Battle: {user1.display_name} vs {user2.display_name}",
         description=truncate_text(result.strip(), 1500),
@@ -5584,7 +5264,6 @@ async def dating_show(ctx):
     eligible = [m for m in ctx.guild.members if not m.bot and str(m.id) not in guild_marriages]
     if len(eligible) < 3:
         return await ctx.send("📭 Not enough unmarried members here for a dating show yet.")
-
     contestants = random.sample(eligible, 3)
     context = "\n".join(f"- {m.display_name}: {_birthday_context(m, ctx.guild)}" for m in contestants)
     prompt = (
@@ -5598,12 +5277,7 @@ async def dating_show(ctx):
         except Exception as e:
             print(f"🚨 Dating show error: {e}")
             return await ctx.send("❌ Couldn't cast the show right now, try again in a bit.")
-
-    embed = discord.Embed(
-        title="💘 Tonight On... The Dating Show",
-        description=truncate_text(scenario.strip(), 1500),
-        color=discord.Color.magenta()
-    )
+    embed = discord.Embed(title="💘 Tonight On... The Dating Show", description=truncate_text(scenario.strip(), 1500), color=discord.Color.magenta())
     embed.add_field(name="Contestants", value=", ".join(m.mention for m in contestants), inline=False)
     await ctx.send(embed=embed)
 
@@ -5611,14 +5285,10 @@ async def dating_show(ctx):
 # 🖼️ CURSED COMBO GENERATOR
 # --------------------------------------------------------
 CURSED_SCENARIOS = [
-    "running a lemonade stand during a zombie apocalypse",
-    "being trapped in an elevator for 8 hours",
-    "co-hosting a cooking show that only makes cereal",
-    "starting a band that only plays kazoo covers",
-    "opening a haunted laundromat",
-    "being forced to compete on a reality TV show about competitive napping",
-    "running for mayor of a town that doesn't exist",
-    "being the two finalists in a hot dog eating contest neither of them wanted to enter",
+    "running a lemonade stand during a zombie apocalypse", "being trapped in an elevator for 8 hours",
+    "co-hosting a cooking show that only makes cereal", "starting a band that only plays kazoo covers",
+    "opening a haunted laundromat", "being forced to compete on a reality TV show about competitive napping",
+    "running for mayor of a town that doesn't exist", "being the two finalists in a hot dog eating contest neither of them wanted to enter",
 ]
 
 @bot.command(name="cursedcombo", usage="[@user1] [@user2]", help="Mashes two random (or mentioned) members + a random scenario into an absurd AI short story.")
@@ -5626,14 +5296,12 @@ async def cursed_combo(ctx, user1: discord.Member = None, user2: discord.Member 
     members_pool = [m for m in ctx.guild.members if not m.bot]
     if len(members_pool) < 2:
         return await ctx.send("📭 Not enough members here for a cursed combo.")
-
     if not user1 or not user2:
         picks = random.sample(members_pool, 2)
         user1 = user1 or picks[0]
         user2 = user2 or (picks[1] if picks[0].id != user1.id else picks[0])
         if user1.id == user2.id:
             user2 = next(m for m in members_pool if m.id != user1.id)
-
     scenario = random.choice(CURSED_SCENARIOS)
     prompt = (
         f"Write a short, absurd, funny story (4-6 sentences) starring two Discord users named "
@@ -5646,7 +5314,6 @@ async def cursed_combo(ctx, user1: discord.Member = None, user2: discord.Member 
         except Exception as e:
             print(f"🚨 Cursed combo error: {e}")
             return await ctx.send("❌ Couldn't generate a cursed combo right now.")
-
     embed = discord.Embed(
         title=f"🖼️ Cursed Combo: {user1.display_name} + {user2.display_name}",
         description=f"*{scenario}*\n\n{truncate_text(story.strip(), 1500)}",
@@ -5657,7 +5324,7 @@ async def cursed_combo(ctx, user1: discord.Member = None, user2: discord.Member 
 # --------------------------------------------------------
 # 📸 CAPTION BATTLE
 # --------------------------------------------------------
-active_caption_battles = {}  # { channel_id: {"captions": {user_id: text}} } -- in-memory, doesn't need to survive a restart
+active_caption_battles = {}
 CAPTION_BATTLE_IMAGE_PROMPTS = [
     "a raccoon wearing a business suit giving a presentation, digital art",
     "a cat astronaut floating in space holding a slice of pizza, digital art",
@@ -5670,33 +5337,22 @@ CAPTION_BATTLE_IMAGE_PROMPTS = [
 async def caption_battle(ctx):
     if ctx.channel.id in active_caption_battles:
         return await ctx.send("❌ There's already an active caption battle in this channel. Finish it first.")
-
     prompt = random.choice(CAPTION_BATTLE_IMAGE_PROMPTS)
     async with ctx.typing():
         image_bytes = await generate_pollinations_image(prompt)
-
     if not image_bytes:
         return await ctx.send("❌ Couldn't generate an image right now, try again in a bit.")
-
     file = discord.File(io.BytesIO(image_bytes), filename="battle.png")
-    embed = discord.Embed(
-        title="📸 Caption Battle!",
-        description="Submit your caption with `?submitcaption <your caption>`. Voting starts in 60 seconds!",
-        color=discord.Color.blue()
-    )
+    embed = discord.Embed(title="📸 Caption Battle!", description="Submit your caption with `?submitcaption <your caption>`. Voting starts in 60 seconds!", color=discord.Color.blue())
     embed.set_image(url="attachment://battle.png")
     await ctx.send(embed=embed, file=file)
-
     active_caption_battles[ctx.channel.id] = {"captions": {}}
-
     await asyncio.sleep(60)
-
     battle = active_caption_battles.get(ctx.channel.id)
     if not battle or len(battle["captions"]) < 2:
         active_caption_battles.pop(ctx.channel.id, None)
         return await ctx.send("📭 Not enough captions submitted (need at least 2) -- caption battle cancelled.")
-
-    entries = list(battle["captions"].items())[:10]  # cap to keep the poll reasonable (10 number emojis available)
+    entries = list(battle["captions"].items())[:10]
     description = "\n".join(f"{NUMBER_EMOJIS[i]} <@{uid}>: {cap}" for i, (uid, cap) in enumerate(entries))
     vote_embed = discord.Embed(title="🗳️ Vote for the best caption!", description=description, color=discord.Color.green())
     vote_msg = await ctx.send(embed=vote_embed)
@@ -5705,7 +5361,6 @@ async def caption_battle(ctx):
             await vote_msg.add_reaction(NUMBER_EMOJIS[i])
         except Exception:
             break
-
     active_caption_battles.pop(ctx.channel.id, None)
 
 @bot.command(name="submitcaption", usage="<caption>", help="Submit your caption for the active ?captionbattle in this channel.")
@@ -5713,7 +5368,6 @@ async def submit_caption(ctx, *, caption: str):
     battle = active_caption_battles.get(ctx.channel.id)
     if not battle:
         return await ctx.send("❌ No active caption battle in this channel. Start one with `?captionbattle`.")
-
     battle["captions"][ctx.author.id] = truncate_text(caption, 150)
     try:
         await ctx.message.add_reaction("✅")
@@ -5728,17 +5382,14 @@ async def submit_caption(ctx, *, caption: str):
 async def mediate(ctx, user1: discord.Member, user2: discord.Member):
     if user1.id == user2.id:
         return await ctx.send("❌ Need two different people to mediate between.")
-
     async with ctx.typing():
         relevant = []
         async for m in ctx.channel.history(limit=200):
             if m.author.id in (user1.id, user2.id) and m.content.strip():
                 relevant.append(m)
         relevant.reverse()
-
         if len(relevant) < 4:
             return await ctx.send("📭 Not enough recent messages between them in this channel to mediate anything.")
-
         transcript = "\n".join(f"{m.author.display_name}: {m.content}" for m in relevant[-60:])
         prompt = (
             f"Here is a recent exchange between two Discord users, {user1.display_name} and {user2.display_name}:\n\n"
@@ -5753,12 +5404,7 @@ async def mediate(ctx, user1: discord.Member, user2: discord.Member):
         except Exception as e:
             print(f"🚨 Mediate error: {e}")
             return await ctx.send("❌ Couldn't mediate right now, try again in a bit.")
-
-        embed = discord.Embed(
-            title=f"⚖️ Mediation: {user1.display_name} vs {user2.display_name}",
-            description=response,
-            color=discord.Color.blue()
-        )
+        embed = discord.Embed(title=f"⚖️ Mediation: {user1.display_name} vs {user2.display_name}", description=response, color=discord.Color.blue())
         await ctx.send(embed=embed)
 
 # --------------------------------------------------------
@@ -5768,9 +5414,7 @@ async def mediate(ctx, user1: discord.Member, user2: discord.Member):
 async def twin(ctx, member: discord.Member = None):
     target = member or ctx.author
     gid = str(ctx.guild.id)
-
     async with ctx.typing():
-        # --- Voice time together (guild-wide, all-time, from on_voice_state_update tracking) ---
         vc_seconds = defaultdict(float)
         for pair_key, seconds in voice_time_together.get(gid, {}).items():
             a_str, b_str = pair_key.split("-")
@@ -5778,14 +5422,10 @@ async def twin(ctx, member: discord.Member = None):
                 vc_seconds[int(b_str)] += seconds
             elif b_str == str(target.id):
                 vc_seconds[int(a_str)] += seconds
-
-        # --- Replies exchanged + back-to-back chat activity (scanned from this channel's recent history) ---
         reply_counts = defaultdict(int)
         coactivity_counts = defaultdict(int)
-
         history = [m async for m in ctx.channel.history(limit=300) if not m.author.bot]
-        history.reverse()  # oldest first, so we can compare consecutive messages by time
-
+        history.reverse()
         for i, msg in enumerate(history):
             ref_author = None
             if msg.reference:
@@ -5797,13 +5437,11 @@ async def twin(ctx, member: discord.Member = None):
                         ref_author = ref_msg.author
                     except Exception:
                         ref_author = None
-
             if ref_author and not ref_author.bot:
                 if msg.author.id == target.id and ref_author.id != target.id:
                     reply_counts[ref_author.id] += 1
                 elif ref_author.id == target.id and msg.author.id != target.id:
                     reply_counts[msg.author.id] += 1
-
             if i > 0:
                 prev = history[i - 1]
                 gap = (msg.created_at - prev.created_at).total_seconds()
@@ -5812,25 +5450,18 @@ async def twin(ctx, member: discord.Member = None):
                         coactivity_counts[prev.author.id] += 1
                     elif prev.author.id == target.id:
                         coactivity_counts[msg.author.id] += 1
-
         candidate_ids = (set(vc_seconds) | set(reply_counts) | set(coactivity_counts)) - {target.id}
         if not candidate_ids:
             return await ctx.send(f"📭 Not enough voice time or chat activity with anyone yet to find a match for {target.display_name}.")
-
-        # VC time weighted heaviest (strongest signal of real hangout time),
-        # then replies, then just being active in chat around the same time.
         def combined_score(uid):
             return (vc_seconds.get(uid, 0) / 60.0) * 3 + reply_counts.get(uid, 0) * 2 + coactivity_counts.get(uid, 0) * 1
-
         best_uid = max(candidate_ids, key=combined_score)
         best_member = ctx.guild.get_member(best_uid)
         if not best_member:
             return await ctx.send("📭 Found a match, but they're no longer in this server.")
-
         vc_minutes = round(vc_seconds.get(best_uid, 0) / 60)
         replies = reply_counts.get(best_uid, 0)
         coactivity = coactivity_counts.get(best_uid, 0)
-
         breakdown = []
         if vc_minutes > 0:
             breakdown.append(f"🎧 **{vc_minutes}** minutes together in voice")
@@ -5838,12 +5469,7 @@ async def twin(ctx, member: discord.Member = None):
             breakdown.append(f"↩️ **{replies}** replies exchanged")
         if coactivity > 0:
             breakdown.append(f"🕐 **{coactivity}** times active back-to-back in chat")
-
-        embed = discord.Embed(
-            title=f"🧬 {target.display_name}'s Closest Connection",
-            description=f"**{best_member.mention}**\n\n" + "\n".join(breakdown),
-            color=discord.Color.teal()
-        )
+        embed = discord.Embed(title=f"🧬 {target.display_name}'s Closest Connection", description=f"**{best_member.mention}**\n\n" + "\n".join(breakdown), color=discord.Color.teal())
         embed.set_thumbnail(url=best_member.display_avatar.url)
         embed.set_footer(text="Based on VC time together, replies, and simultaneous chat activity")
         await ctx.send(embed=embed)
@@ -5852,9 +5478,6 @@ async def twin(ctx, member: discord.Member = None):
 # 🗳️ ANONYMOUS CONFESSIONS (AI-screened)
 # --------------------------------------------------------
 async def classify_confession(text: str) -> tuple[str, str]:
-    """Returns (label, reason). label is one of SAFE / BLOCK / ESCALATE.
-    Fails safe: if the classifier call itself fails, defaults to BLOCK rather
-    than posting something unscreened."""
     prompt = (
         "You are a content safety classifier for an anonymous confession box on a Discord server. "
         f"Classify this submitted confession:\n\n\"{text}\"\n\n"
@@ -5875,7 +5498,6 @@ async def classify_confession(text: str) -> tuple[str, str]:
     except Exception as e:
         print(f"⚠️ Confession classification failed, defaulting to BLOCK: {e}")
         return "BLOCK", "Safety check is temporarily unavailable, try again shortly."
-
     label_match = re.search(r"LABEL:\s*(SAFE|BLOCK|ESCALATE)", result, re.IGNORECASE)
     reason_match = re.search(r"REASON:\s*(.+)", result)
     label = label_match.group(1).upper() if label_match else "BLOCK"
@@ -5885,27 +5507,16 @@ async def classify_confession(text: str) -> tuple[str, str]:
 @bot.command(name="confess", usage="<message>", help="Posts your message anonymously to the confessions channel. Works in a server channel, or DM the bot directly. AI-screened for safety first.")
 async def confess(ctx, *, message: str):
     target_guild = None
-
     if ctx.guild is not None:
-        # Delete the invoking message immediately -- this is what actually
-        # makes it anonymous, since otherwise the author would be sitting
-        # right there in the channel history next to it.
         try:
             await ctx.message.delete()
         except Exception:
             pass
         target_guild = ctx.guild
     else:
-        # NEW: works via DM too. Finds which mutual server(s) have a
-        # confessions channel configured; if more than one, the message can
-        # be prefixed with the server ID to pick which one.
-        candidate_guilds = [
-            g for g in bot.guilds
-            if g.get_member(ctx.author.id) and get_configured_channel(g, "confessions_channel_id")
-        ]
+        candidate_guilds = [g for g in bot.guilds if g.get_member(ctx.author.id) and get_configured_channel(g, "confessions_channel_id")]
         if not candidate_guilds:
             return await ctx.author.send("❌ None of your mutual servers with me have a confessions channel set up yet.")
-
         if len(candidate_guilds) == 1:
             target_guild = candidate_guilds[0]
         else:
@@ -5917,10 +5528,7 @@ async def confess(ctx, *, message: str):
                     message = parts[1]
             if target_guild is None:
                 names = "\n".join(f"- **{g.name}** -- ID `{g.id}`" for g in candidate_guilds)
-                return await ctx.author.send(
-                    f"❌ You're in multiple servers with a confessions channel set up. "
-                    f"Prefix your message with the server ID: `?confess <server_id> <message>`\n{names}"
-                )
+                return await ctx.author.send(f"❌ You're in multiple servers with a confessions channel set up. Prefix your message with the server ID: `?confess <server_id> <message>`\n{names}")
 
     confessions_channel = get_configured_channel(target_guild, "confessions_channel_id")
     if not confessions_channel:
@@ -5936,13 +5544,7 @@ async def confess(ctx, *, message: str):
         gid = str(target_guild.id)
         confessions_data[gid] = confessions_data.get(gid, 0) + 1
         save_data(confessions_data, CONFESSIONS_FILE)
-
-        embed = discord.Embed(
-            title=f"🗳️ Anonymous Confession #{confessions_data[gid]}",
-            description=message,
-            color=discord.Color.dark_purple(),
-            timestamp=datetime.now(timezone.utc)
-        )
+        embed = discord.Embed(title=f"🗳️ Anonymous Confession #{confessions_data[gid]}", description=message, color=discord.Color.dark_purple(), timestamp=datetime.now(timezone.utc))
         try:
             await confessions_channel.send(embed=embed)
         except Exception as e:
@@ -5952,14 +5554,7 @@ async def confess(ctx, *, message: str):
             await ctx.author.send(f"✅ Your confession was posted anonymously in **{target_guild.name}**.")
         except Exception:
             pass
-
     elif label == "ESCALATE":
-        # SAFETY OVERRIDE: content suggesting self-harm or a real threat never
-        # gets posted publicly no matter how the confession box is designed.
-        # The author gets a direct, supportive reply, and a mod gets privately
-        # alerted (with identity) so a real person can check in -- this is the
-        # one case where the "no mod can unmask anyone" design intentionally
-        # doesn't apply.
         try:
             await ctx.author.send(
                 "I didn't post that one -- it read like you might be going through something serious, "
@@ -5974,14 +5569,10 @@ async def confess(ctx, *, message: str):
         mod_log = get_mod_log_channel(target_guild)
         if mod_log:
             try:
-                await mod_log.send(
-                    f"🚨 **Confession safety escalation** from {ctx.author.mention} ({ctx.author.id}) -- "
-                    f"not posted publicly. Reason: {reason}\n> {message}"
-                )
+                await mod_log.send(f"🚨 **Confession safety escalation** from {ctx.author.mention} ({ctx.author.id}) -- not posted publicly. Reason: {reason}\n> {message}")
             except Exception as e:
                 print(f"⚠️ Failed to send confession escalation alert: {e}")
-
-    else:  # BLOCK
+    else:
         try:
             await ctx.author.send(f"❌ Your confession wasn't posted: {reason}")
         except Exception:
@@ -5991,17 +5582,12 @@ async def confess(ctx, *, message: str):
 # 🧬 FAMILY TREE DIAGRAM
 # --------------------------------------------------------
 def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = None) -> Optional[bytes]:
-    """Renders marriages (red, solid) and friendships (green, dashed) as an
-    actual diagram via matplotlib+networkx. Returns PNG bytes, or None if
-    there's nothing to draw / the optional dependency isn't installed."""
     if not FAMILY_TREE_AVAILABLE:
         return None
-
     G = nx.Graph()
     relevant_ids = set()
     guild_marriages = get_guild_marriages(guild.id)
     guild_friends = get_guild_friends(guild.id)
-
     if center_id is not None:
         relevant_ids.add(center_id)
         partner = guild_marriages.get(str(center_id))
@@ -6012,24 +5598,16 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
     else:
         for uid_str in list(guild_marriages.keys()) + list(guild_friends.keys()):
             relevant_ids.add(int(uid_str))
-        relevant_ids = set(list(relevant_ids)[:40])  # cap so server-wide trees stay readable
-
+        relevant_ids = set(list(relevant_ids)[:40])
     if not relevant_ids:
         return None
-
     names = {}
     for uid in relevant_ids:
         member = guild.get_member(uid)
         raw_name = member.display_name if member else f"User {uid}"
-        # BUG FIX: matplotlib's default font (DejaVu Sans) has no emoji glyphs,
-        # so any emoji in a display name (very common as nickname decoration)
-        # spammed "Glyph missing" warnings into the logs on every render.
-        # Encoding to latin-1 and dropping anything that doesn't fit strips
-        # emoji/CJK/etc while leaving normal names untouched.
         clean_name = raw_name.encode("latin-1", errors="ignore").decode("latin-1").strip()
         names[uid] = clean_name if clean_name else f"User {uid}"
         G.add_node(uid)
-
     seen_marriage_pairs = set()
     for uid in relevant_ids:
         partner_str = guild_marriages.get(str(uid))
@@ -6039,7 +5617,6 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
             if partner_id in relevant_ids and pair not in seen_marriage_pairs:
                 seen_marriage_pairs.add(pair)
                 G.add_edge(uid, partner_id, kind="marriage")
-
     seen_friend_pairs = set()
     for uid in relevant_ids:
         for fid_str in guild_friends.get(str(uid), []):
@@ -6048,24 +5625,18 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
             if fid in relevant_ids and pair not in seen_friend_pairs and not G.has_edge(uid, fid):
                 seen_friend_pairs.add(pair)
                 G.add_edge(uid, fid, kind="friend")
-
     if G.number_of_edges() == 0:
         return None
-
     plt.figure(figsize=(10, 8))
     pos = nx.spring_layout(G, seed=42, k=0.8)
-
     marriage_edges = [(u, v) for u, v, d in G.edges(data=True) if d.get("kind") == "marriage"]
     friend_edges = [(u, v) for u, v, d in G.edges(data=True) if d.get("kind") == "friend"]
-
     nx.draw_networkx_nodes(G, pos, node_color="#5865F2", node_size=1400)
     nx.draw_networkx_labels(G, pos, labels=names, font_size=8, font_color="white")
     nx.draw_networkx_edges(G, pos, edgelist=marriage_edges, edge_color="#ED4245", width=2.5)
     nx.draw_networkx_edges(G, pos, edgelist=friend_edges, edge_color="#57F287", width=1.5, style="dashed")
-
     plt.axis("off")
     plt.tight_layout()
-
     buf = io.BytesIO()
     plt.savefig(buf, format="png", facecolor="#2b2d31", dpi=150)
     plt.close()
@@ -6076,19 +5647,13 @@ def build_family_tree_image(guild: discord.Guild, center_id: Optional[int] = Non
 async def family_tree(ctx, member: discord.Member = None):
     if not FAMILY_TREE_AVAILABLE:
         return await ctx.send("❌ This feature needs `matplotlib` and `networkx` added to the bot's `requirements.txt` -- ask whoever hosts the bot to add them and redeploy.")
-
     async with ctx.typing():
         image_bytes = await asyncio.to_thread(build_family_tree_image, ctx.guild, member.id if member else None)
-
     if not image_bytes:
         msg = f"📭 {member.display_name} isn't married or listed as friends with anyone yet." if member else "📭 Not enough marriages/friendships on record yet to draw a tree."
         return await ctx.send(msg)
-
     file = discord.File(io.BytesIO(image_bytes), filename="family_tree.png")
-    embed = discord.Embed(
-        title=f"🧬 Family Tree{f' — {member.display_name}' if member else ''}",
-        color=discord.Color.blurple()
-    )
+    embed = discord.Embed(title=f"🧬 Family Tree{f' — {member.display_name}' if member else ''}", color=discord.Color.blurple())
     embed.set_image(url="attachment://family_tree.png")
     embed.set_footer(text="🔴 Red = married   🟢 Green (dashed) = friends")
     await ctx.send(embed=embed, file=file)
@@ -6113,6 +5678,684 @@ async def digest_optin_cmd(ctx):
     await ctx.send("✅ You'll get the weekly digest DM again.")
 
 
+# --------------------------------------------------------
+# 📖 ?bnstory -- AI ROLEPLAY STORY THREADS
+# --------------------------------------------------------
+# Flow: ?bnstory -> pick Public/Private -> thread gets created -> pick
+# genre(s) -> pick a duration (e.g. 45m or 2d, min 30m) -> the AI writes
+# an opening scene and roleplays every other character; the user plays
+# themself by just typing in the thread. As the clock runs down the AI
+# is nudged to wrap the plot up, and when time's up it writes a real
+# ending, then asks if you want to go again (same thread, fresh story)
+# or be done (thread auto-deletes).
+#
+# Session state lives in `story_sessions` (persisted to STORY_SESSIONS_FILE)
+# keyed by thread ID, so an active story survives a Railway restart/redeploy.
+# All the interactive Views below are registered as *persistent* views
+# (custom_id + timeout=None, added via bot.add_view in on_ready) and pull
+# whatever state they need out of `story_sessions` at click-time rather
+# than storing it on the view instance -- that's what makes them safe to
+# reuse across a restart and across many concurrent stories at once.
+
+STORY_GENRE_META = {
+    "adventure": ("🗺️", "Adventure"),
+    "romantic": ("💕", "Romantic"),
+    "horror": ("👻", "Horror"),
+    "emotional": ("😢", "Emotional"),
+    "fantasy": ("🐉", "Fantasy"),
+    "fiction": ("📖", "Fiction"),
+}
+STORY_HISTORY_LIMIT = 40      # messages of context kept per story (both narrator + user turns)
+STORY_MAX_ACTIVE_PER_USER = 2  # simple abuse guard so one person can't spin up endless threads
+
+def save_story_sessions():
+    save_data(story_sessions, STORY_SESSIONS_FILE)
+
+def parse_story_duration(text: str) -> Optional[int]:
+    """Parses '30m' / '2d' style duration strings into seconds. Returns None if invalid."""
+    match = re.fullmatch(r"\s*(\d+)\s*([dm])\s*", text.strip().lower())
+    if not match:
+        return None
+    value, unit = int(match.group(1)), match.group(2)
+    if value <= 0:
+        return None
+    return value * 86400 if unit == "d" else value * 60
+
+def format_story_duration(seconds: int) -> str:
+    if seconds >= 86400 and seconds % 86400 == 0:
+        days = seconds // 86400
+        return f"{days} day{'s' if days != 1 else ''}"
+    minutes = seconds // 60
+    return f"{minutes} minute{'s' if minutes != 1 else ''}"
+
+def build_story_system_prompt(genres: list[str]) -> str:
+    genre_list = ", ".join(STORY_GENRE_META[g][1] for g in genres if g in STORY_GENRE_META)
+    return (
+        "You are the narrator and every non-player character (NPC) in an immersive, richly written text "
+        f"roleplay story. Genre(s): {genre_list}. Write like it's straight out of a gripping novel -- vivid, "
+        "dramatic, emotionally real, full of sensory detail and natural dialogue, never rushed or generic. "
+        "The person you're roleplaying with plays the protagonist, addressed as 'you' -- NEVER speak, think, "
+        "or make decisions on their behalf. Only narrate the world and voice the other characters, then stop "
+        "at a natural moment for them to respond. Stay tightly consistent with everything that has already "
+        "happened in the story so far. Never break character and never mention that you are an AI."
+    )
+
+async def get_story_ai_reply(session: dict, user_message: Optional[str], conclude: bool) -> str:
+    now = datetime.now(timezone.utc)
+    start_time = datetime.fromisoformat(session["start_time"])
+    end_time = datetime.fromisoformat(session["end_time"])
+    total = max(1.0, (end_time - start_time).total_seconds())
+    frac_left = max(0.0, (end_time - now).total_seconds() / total)
+
+    if conclude:
+        pacing = (
+            "This story must end now. Write a dramatic, emotionally satisfying FINAL scene that resolves "
+            "the plot and brings the story to a clear, definitive close -- do not leave it open-ended or "
+            "trail off. Around 150-300 words."
+        )
+    elif frac_left < 0.15:
+        pacing = "Very little time is left in this story -- start moving the plot toward its climax and a resolution soon."
+    elif frac_left < 0.4:
+        pacing = "The story is past its midpoint -- start raising the stakes and deepening the plot."
+    else:
+        pacing = "The story is still early -- take your time building the scene, characters, and world."
+
+    system_content = build_story_system_prompt(session["genres"]) + "\n\n" + pacing
+    messages = [{"role": "system", "content": system_content}]
+    messages.extend(session["history"][-STORY_HISTORY_LIMIT:])
+    if user_message:
+        messages.append({"role": "user", "content": user_message})
+    elif conclude:
+        messages.append({"role": "user", "content": "[The story must conclude now.]"})
+    if len(messages) == 1:
+        # Nothing but the system prompt (brand new story, no history yet) --
+        # give it a nudge so it actually writes the opening scene.
+        messages.append({"role": "user", "content": "Begin the story now."})
+
+    def _call():
+        completion = groq_client.chat.completions.create(
+            model=GROQ_CHAT_MODEL,
+            messages=messages,
+            **GROQ_CHAT_REASONING_KWARGS,
+        )
+        return completion.choices[0].message.content
+
+    return await asyncio.to_thread(_call)
+
+async def send_genre_prompt(thread: discord.Thread):
+    embed = discord.Embed(
+        title="🎭 Choose Your Genre(s)",
+        description="Pick one or more genres below, then hit **Confirm**. Mixing genres blends them together (e.g. Adventure + Romantic).",
+        color=discord.Color.purple()
+    )
+    embed.add_field(name="Options", value=" • ".join(f"{e} {n}" for e, n in STORY_GENRE_META.values()), inline=False)
+    await thread.send(embed=embed, view=StoryGenreView())
+
+async def conclude_story(thread: discord.Thread, session: dict, final_user_message: Optional[str] = None):
+    if session.get("state") == "concluding":
+        return  # already being wrapped up -- avoids double-firing (on_message vs. the background loop racing)
+    session["state"] = "concluding"
+    save_story_sessions()
+
+    if final_user_message:
+        session["history"].append({"role": "user", "content": final_user_message})
+
+    async with thread.typing():
+        try:
+            ending = await get_story_ai_reply(session, user_message=None, conclude=True)
+        except Exception as e:
+            print(f"🚨 Story conclusion AI error in thread {thread.id}: {e}")
+            ending = "*...and with that, the story quietly comes to a close.*"
+
+    session["history"].append({"role": "assistant", "content": ending})
+    session["state"] = "concluded_wait"
+    save_story_sessions()
+
+    await safe_send(thread, f"🏁 **The End**\n\n{ending}")
+
+    embed = discord.Embed(
+        title="📖 Story Finished!",
+        description="Want to start another one in this thread?",
+        color=discord.Color.gold()
+    )
+    await thread.send(embed=embed, view=StoryContinueView())
+
+async def handle_story_message(message: discord.Message, session: dict):
+    """Called from on_message for any non-command message sent inside an
+    active story thread. Handles private-thread write permissions, routes
+    the message to the AI, and posts its reply."""
+    thread = message.channel
+    author = message.author
+
+    if session["visibility"] == "private":
+        can_write = author.id == session["owner_id"] or author.id in session.get("allowed_write", [])
+        if not can_write:
+            can_view = author.id in session.get("allowed_view", [])
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            if can_view:
+                try:
+                    await author.send(
+                        f"👀 You can view **{thread.name}** but you don't have write access yet. "
+                        f"Ask the story's creator to run `?stallowwrite @{author.name}` in the thread."
+                    )
+                except Exception:
+                    pass
+            return
+
+    now = datetime.now(timezone.utc)
+    end_time = datetime.fromisoformat(session["end_time"])
+    if now >= end_time:
+        await conclude_story(thread, session, final_user_message=f"{author.display_name}: {message.content}")
+        return
+
+    session["history"].append({"role": "user", "content": f"{author.display_name}: {message.content}"})
+    async with thread.typing():
+        try:
+            reply = await get_story_ai_reply(session, user_message=None, conclude=False)
+        except Exception as e:
+            print(f"🚨 Story AI error in thread {thread.id}: {e}")
+            return await thread.send("❌ Something went wrong continuing the story -- try sending your message again.")
+
+    session["history"] = session["history"][-STORY_HISTORY_LIMIT:]
+    session["history"].append({"role": "assistant", "content": reply})
+    save_story_sessions()
+    await safe_send(thread, reply)
+
+async def start_story_thread(interaction: Interaction, owner: discord.Member, visibility: str):
+    channel = interaction.channel
+    guild = interaction.guild
+    thread_kind = discord.ChannelType.public_thread if visibility == "public" else discord.ChannelType.private_thread
+    thread_name = f"{'📖' if visibility == 'public' else '🔒'} {owner.display_name}'s Story"
+
+    try:
+        thread = await channel.create_thread(name=thread_name[:100], type=thread_kind, auto_archive_duration=1440)
+    except discord.Forbidden:
+        return await interaction.followup.send("❌ I don't have permission to create threads here.", ephemeral=True)
+    except discord.HTTPException:
+        if visibility == "private":
+            return await interaction.followup.send(
+                "❌ Couldn't create a private thread -- this server may not support them (needs a certain "
+                "boost level). Try `?bnstory` again and pick **Public** instead.", ephemeral=True
+            )
+        return await interaction.followup.send("❌ Couldn't create the thread -- try again in a bit.", ephemeral=True)
+
+    try:
+        await thread.add_user(owner)
+    except Exception:
+        pass
+
+    story_sessions[str(thread.id)] = {
+        "guild_id": guild.id,
+        "owner_id": owner.id,
+        "visibility": visibility,
+        "state": "genre",
+        "genres": [],
+        "duration_seconds": None,
+        "start_time": None,
+        "end_time": None,
+        "history": [],
+        "allowed_view": [],
+        "allowed_write": [],
+    }
+    save_story_sessions()
+
+    await interaction.followup.send(f"📖 Story thread created: {thread.mention}", ephemeral=True)
+
+    intro_lines = [f"📖 {owner.mention}, let's set up your story!"]
+    if visibility == "private":
+        intro_lines.append(
+            "🔒 This is a **private** thread -- only you can see it right now. Use `?stallowsee @user` to let "
+            "someone view it, or `?stallowwrite @user` to also let them join in and write."
+        )
+    else:
+        intro_lines.append("🌍 This is a **public** thread -- anyone can join in and write.")
+    await thread.send("\n".join(intro_lines))
+
+    await send_genre_prompt(thread)
+
+
+class StoryVisibilityView(ui.View):
+    """Short-lived, not persistent -- picked immediately after ?bnstory, so
+    surviving a mid-restart is an acceptable tradeoff for keeping this simple."""
+    def __init__(self, owner: discord.Member):
+        super().__init__(timeout=120)
+        self.owner = owner
+        self.message = None
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content="⌛ Timed out -- run `?bnstory` again when you're ready.", view=self)
+            except Exception:
+                pass
+
+    async def _check(self, interaction: Interaction) -> bool:
+        if interaction.user.id != self.owner.id:
+            await interaction.response.send_message("Only the person who ran `?bnstory` can choose this!", ephemeral=True)
+            return False
+        return True
+
+    @ui.button(label="🌍 Public", style=discord.ButtonStyle.primary)
+    async def public_btn(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.defer()
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+        await start_story_thread(interaction, self.owner, "public")
+
+    @ui.button(label="🔒 Private", style=discord.ButtonStyle.secondary)
+    async def private_btn(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.defer()
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+        await start_story_thread(interaction, self.owner, "private")
+
+
+class StoryGenreSelect(ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(label=name, emoji=emoji, value=key)
+            for key, (emoji, name) in STORY_GENRE_META.items()
+        ]
+        super().__init__(
+            custom_id="bnstory_genre_select",
+            placeholder="Choose one or more genres...",
+            min_values=1, max_values=len(options), options=options,
+        )
+
+    async def callback(self, interaction: Interaction):
+        session = story_sessions.get(str(interaction.channel.id))
+        if not session or session.get("state") != "genre":
+            return await interaction.response.send_message("❌ This story setup isn't active anymore.", ephemeral=True)
+        if interaction.user.id != session["owner_id"]:
+            return await interaction.response.send_message("Only the story's creator can choose this!", ephemeral=True)
+        session["genres"] = self.values
+        save_story_sessions()
+        names = ", ".join(STORY_GENRE_META[v][1] for v in self.values)
+        await interaction.response.send_message(f"✅ Selected: **{names}** -- click **Confirm** when ready!", ephemeral=True)
+
+class StoryGenreView(ui.View):
+    """Persistent -- registered via bot.add_view() in on_ready. Reads
+    everything it needs from story_sessions[thread_id] at click-time instead
+    of storing state on the view instance, so it's safe to share one
+    registered instance across every concurrent story and across restarts."""
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(StoryGenreSelect())
+
+    @ui.button(label="Confirm ✅", style=discord.ButtonStyle.success, custom_id="bnstory_genre_confirm")
+    async def confirm(self, interaction: Interaction, button: ui.Button):
+        session = story_sessions.get(str(interaction.channel.id))
+        if not session or session.get("state") != "genre":
+            return await interaction.response.send_message("❌ This story setup isn't active anymore.", ephemeral=True)
+        if interaction.user.id != session["owner_id"]:
+            return await interaction.response.send_message("Only the story's creator can do that!", ephemeral=True)
+        if not session.get("genres"):
+            return await interaction.response.send_message("❌ Pick at least one genre from the dropdown first.", ephemeral=True)
+        await interaction.response.send_modal(StoryDurationModal())
+
+
+class StoryDurationModal(ui.Modal, title="Story Duration"):
+    duration_input = ui.TextInput(
+        label="Duration (e.g. 30m or 2d, min 30m)",
+        placeholder="30m",
+        max_length=10,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: Interaction):
+        thread_id = str(interaction.channel.id)
+        session = story_sessions.get(thread_id)
+        if not session or session.get("state") != "genre":
+            return await interaction.response.send_message("❌ This story setup isn't active anymore.", ephemeral=True)
+        if interaction.user.id != session["owner_id"]:
+            return await interaction.response.send_message("Only the story's creator can do that!", ephemeral=True)
+
+        seconds = parse_story_duration(self.duration_input.value)
+        if seconds is None:
+            return await interaction.response.send_message(
+                "❌ Couldn't parse that. Use a number followed by `d` (days) or `m` (minutes), e.g. `45m` or `2d`.",
+                ephemeral=True
+            )
+        if seconds < 1800:
+            return await interaction.response.send_message("❌ The minimum story duration is **30 minutes** (`30m`).", ephemeral=True)
+
+        await interaction.response.defer()
+
+        now = datetime.now(timezone.utc)
+        session["duration_seconds"] = seconds
+        session["start_time"] = now.isoformat()
+        session["end_time"] = (now + timedelta(seconds=seconds)).isoformat()
+        session["state"] = "active"
+        session["history"] = []
+        save_story_sessions()
+
+        thread = interaction.channel
+        genre_names = ", ".join(STORY_GENRE_META[g][1] for g in session["genres"])
+        await thread.send(
+            f"🎬 **Genre:** {genre_names} • **Duration:** {format_story_duration(seconds)}\n"
+            f"The story begins now -- just type in this thread to play your part!"
+        )
+
+        async with thread.typing():
+            try:
+                opening = await get_story_ai_reply(session, user_message=None, conclude=False)
+            except Exception as e:
+                print(f"🚨 Story opening AI error in thread {thread.id}: {e}")
+                opening = "*...the story hesitates to begin. Try saying something to kick things off.*"
+
+        session["history"].append({"role": "assistant", "content": opening})
+        save_story_sessions()
+        await safe_send(thread, opening)
+
+
+class StoryContinueView(ui.View):
+    """Persistent -- registered via bot.add_view() in on_ready, same reasoning as StoryGenreView."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Yes, another story!", style=discord.ButtonStyle.success, emoji="🔁", custom_id="bnstory_continue_yes")
+    async def yes(self, interaction: Interaction, button: ui.Button):
+        thread_id = str(interaction.channel.id)
+        session = story_sessions.get(thread_id)
+        if not session or session.get("state") != "concluded_wait":
+            return await interaction.response.send_message("❌ This isn't waiting on a response right now.", ephemeral=True)
+        if interaction.user.id != session["owner_id"]:
+            return await interaction.response.send_message("Only the story's creator can choose this!", ephemeral=True)
+
+        session["state"] = "genre"
+        session["genres"] = []
+        session["duration_seconds"] = None
+        session["start_time"] = None
+        session["end_time"] = None
+        session["history"] = []
+        save_story_sessions()
+
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+        await send_genre_prompt(interaction.channel)
+
+    @ui.button(label="No, I'm done", style=discord.ButtonStyle.danger, emoji="🛑", custom_id="bnstory_continue_no")
+    async def no(self, interaction: Interaction, button: ui.Button):
+        thread_id = str(interaction.channel.id)
+        session = story_sessions.get(thread_id)
+        if not session or session.get("state") != "concluded_wait":
+            return await interaction.response.send_message("❌ This isn't waiting on a response right now.", ephemeral=True)
+        if interaction.user.id != session["owner_id"]:
+            return await interaction.response.send_message("Only the story's creator can choose this!", ephemeral=True)
+
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(content="👋 Thanks for the story! This thread will be deleted shortly.", view=self)
+
+        story_sessions.pop(thread_id, None)
+        save_story_sessions()
+        bot.loop.create_task(delete_thread_later(interaction.channel, 10))
+
+
+# NEW: catches stories whose timer runs out while nobody's actively typing --
+# without this, a story would just sit "active" forever until someone happens
+# to send another message (which is what triggers the inline expiry check in
+# handle_story_message). Runs independently of that per-message check.
+@tasks.loop(minutes=5.0)
+async def story_expiry_check_loop():
+    now = datetime.now(timezone.utc)
+    for thread_id_str, session in list(story_sessions.items()):
+        if session.get("state") != "active":
+            continue
+        try:
+            end_time = datetime.fromisoformat(session["end_time"])
+        except Exception:
+            continue
+        if now >= end_time:
+            thread = bot.get_channel(int(thread_id_str))
+            if not thread:
+                story_sessions.pop(thread_id_str, None)
+                save_story_sessions()
+                continue
+            bot.loop.create_task(conclude_story(thread, session))
+
+@story_expiry_check_loop.error
+async def story_expiry_check_loop_error(error):
+    print(f"🚨 Story Expiry Check Loop Error: {error}")
+
+
+@bot.command(name="bnstory", help="Starts an interactive AI roleplay story -- pick public/private, genre(s), and a duration, then just chat in the thread to play it out.")
+async def begin_story(ctx):
+    if ctx.guild is None:
+        return await ctx.send("❌ `?bnstory` needs to be run in a server (threads can't be created in DMs).")
+
+    owned = sum(
+        1 for s in story_sessions.values()
+        if s.get("owner_id") == ctx.author.id and s.get("guild_id") == ctx.guild.id
+    )
+    if owned >= STORY_MAX_ACTIVE_PER_USER:
+        return await ctx.send(f"❌ You already have {STORY_MAX_ACTIVE_PER_USER} story threads going on this server. Finish or end one first.")
+
+    embed = discord.Embed(
+        title="📖 Begin a Story",
+        description="Should this be a **public** thread (anyone can join and write) or a **private** thread (only you, until you invite people)?",
+        color=discord.Color.blurple()
+    )
+    view = StoryVisibilityView(ctx.author)
+    view.message = await ctx.send(embed=embed, view=view)
+
+@bot.command(name="stallowsee", usage="@user", help="[Story creator only] Lets someone view your private story thread (run this inside the thread).")
+async def story_allow_see(ctx, member: discord.Member):
+    if not isinstance(ctx.channel, discord.Thread):
+        return await ctx.send("❌ Run this inside the story thread.")
+    session = story_sessions.get(str(ctx.channel.id))
+    if not session:
+        return await ctx.send("❌ This isn't an active `?bnstory` thread.")
+    if session["visibility"] != "private":
+        return await ctx.send("❌ This story is public -- everyone can already see it.")
+    if session["owner_id"] != ctx.author.id:
+        return await ctx.send("❌ Only this story's creator can do that.")
+
+    try:
+        await ctx.channel.add_user(member)
+    except Exception as e:
+        return await ctx.send(f"❌ Couldn't add them: {e}")
+
+    if member.id not in session["allowed_view"]:
+        session["allowed_view"].append(member.id)
+    save_story_sessions()
+    await ctx.send(f"👀 {member.mention} can now see this story. They're read-only for now -- use `?stallowwrite @user` to let them join in and write.")
+
+@bot.command(name="stallowwrite", usage="@user", help="[Story creator only] Lets someone view AND write in your private story thread (run this inside the thread).")
+async def story_allow_write(ctx, member: discord.Member):
+    if not isinstance(ctx.channel, discord.Thread):
+        return await ctx.send("❌ Run this inside the story thread.")
+    session = story_sessions.get(str(ctx.channel.id))
+    if not session:
+        return await ctx.send("❌ This isn't an active `?bnstory` thread.")
+    if session["visibility"] != "private":
+        return await ctx.send("❌ This story is public -- everyone can already write here.")
+    if session["owner_id"] != ctx.author.id:
+        return await ctx.send("❌ Only this story's creator can do that.")
+
+    try:
+        await ctx.channel.add_user(member)
+    except Exception as e:
+        return await ctx.send(f"❌ Couldn't add them: {e}")
+
+    if member.id not in session["allowed_view"]:
+        session["allowed_view"].append(member.id)
+    if member.id not in session["allowed_write"]:
+        session["allowed_write"].append(member.id)
+    save_story_sessions()
+    await ctx.send(f"✍️ {member.mention} can now see and write in this story!")
+
+
+# --------------------------------------------------------
+# 🖼️ ?genpfp -- AI AVATAR GENERATOR (crop-free resize + modify loop)
+# --------------------------------------------------------
+def process_avatar_image(image_bytes: bytes) -> bytes:
+    """Letterboxes the image onto a transparent SQUARE canvas instead of
+    letting Discord center-crop it into a square -- so nothing gets cut out
+    -- then downsizes if needed to stay well under Discord's avatar limits."""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    w, h = img.size
+    side = max(w, h)
+    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    canvas.paste(img, ((side - w) // 2, (side - h) // 2), img)
+
+    MAX_SIDE = 1024
+    if side > MAX_SIDE:
+        canvas = canvas.resize((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()
+
+def can_manage_bot_identity(user, guild: Optional[discord.Guild]) -> bool:
+    if guild is not None:
+        member = guild.get_member(user.id)
+        return bool(member and member.guild_permissions.administrator)
+    # DMs have no guild permissions to check against -- fall back to the same
+    # trusted-owner allowlist used elsewhere for global, identity-affecting DM commands.
+    return user.name.lower() in STATUS_COMMAND_OWNERS
+
+class PfpModifyModal(ui.Modal, title="Modify the Image"):
+    change_request = ui.TextInput(
+        label="What should change?",
+        placeholder="e.g. make the background purple, add glasses",
+        style=discord.TextStyle.paragraph,
+        max_length=300,
+    )
+
+    def __init__(self, result_view: "PfpResultView"):
+        super().__init__()
+        self.result_view = result_view
+
+    async def on_submit(self, interaction: Interaction):
+        await interaction.response.defer()
+        new_prompt = f"{self.result_view.prompt}\n\nApply this change to the image: {self.change_request.value}"
+        raw_bytes = await asyncio.to_thread(generate_gemini_image, new_prompt)
+        if not raw_bytes:
+            return await interaction.followup.send("❌ Couldn't generate that -- try rephrasing the change.", ephemeral=True)
+
+        processed = raw_bytes
+        if PFP_TOOLS_AVAILABLE:
+            try:
+                processed = await asyncio.to_thread(process_avatar_image, raw_bytes)
+            except Exception as e:
+                print(f"⚠️ Avatar resize failed, using raw image: {e}")
+
+        new_view = PfpResultView(self.result_view.author_id, new_prompt, processed)
+        embed = discord.Embed(
+            title="🖼️ Updated Image",
+            description="Here's the modified version -- set it as the bot's PFP, tweak it again, or cancel.",
+            color=discord.Color.blurple()
+        )
+        file = discord.File(io.BytesIO(processed), filename="pfp.png")
+        embed.set_image(url="attachment://pfp.png")
+        sent = await interaction.followup.send(embed=embed, file=file, view=new_view)
+        new_view.message = sent
+
+class PfpResultView(ui.View):
+    def __init__(self, author_id: int, prompt: str, image_bytes: bytes):
+        super().__init__(timeout=300)
+        self.author_id = author_id
+        self.prompt = prompt
+        self.image_bytes = image_bytes
+        self.message = None
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+    async def _check(self, interaction: Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Only the person who generated this can use these buttons.", ephemeral=True)
+            return False
+        return True
+
+    @ui.button(label="✅ Set as PFP", style=discord.ButtonStyle.success)
+    async def set_pfp(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            await bot.user.edit(avatar=self.image_bytes)
+        except discord.HTTPException as e:
+            return await interaction.followup.send(
+                f"❌ Discord rejected the avatar change: {e}. (Avatar changes are rate-limited to roughly twice per hour.)",
+                ephemeral=True
+            )
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+        await interaction.followup.send("✅ Bot avatar updated! (This changes it everywhere the bot is added, not just here.)")
+
+    @ui.button(label="✏️ Modify", style=discord.ButtonStyle.primary)
+    async def modify(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.send_modal(PfpModifyModal(self))
+
+    @ui.button(label="❌ Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        for child in self.children:
+            child.disabled = True
+        await interaction.response.edit_message(view=self)
+
+@bot.command(name="genpfp", usage="<description>", help="[Admins only, works in DM too] AI-generates an image, auto-fits it to Discord's avatar boundaries with nothing cropped, then lets you set it as the bot's PFP or ask for changes.")
+async def generate_pfp(ctx, *, description: str):
+    if not can_manage_bot_identity(ctx.author, ctx.guild):
+        return await ctx.send("❌ You're not permitted to use this command." if ctx.guild is None else "❌ You need **Administrator** permission to use this.")
+
+    if gemini_client is None:
+        return await ctx.send("❌ Image generation isn't configured -- `GEMINI_API_KEY` needs to be set.")
+
+    async with ctx.typing():
+        raw_bytes = await asyncio.to_thread(generate_gemini_image, description)
+        if not raw_bytes:
+            return await ctx.send("❌ Couldn't generate an image for that description, try rephrasing it.")
+
+        processed = raw_bytes
+        note = ""
+        if PFP_TOOLS_AVAILABLE:
+            try:
+                processed = await asyncio.to_thread(process_avatar_image, raw_bytes)
+                note = " (auto-fit to a square so nothing gets cropped)"
+            except Exception as e:
+                print(f"⚠️ Avatar resize failed, using raw image: {e}")
+                note = " (⚠️ couldn't auto-resize -- Discord may crop this one)"
+        else:
+            note = " (⚠️ Pillow isn't installed -- add it to requirements.txt for auto-resize; Discord may crop this one)"
+
+    embed = discord.Embed(
+        title="🖼️ Generated Image",
+        description=f"Here's your image{note}. Set it as the bot's avatar, ask for a change, or cancel.",
+        color=discord.Color.blurple()
+    )
+    file = discord.File(io.BytesIO(processed), filename="pfp.png")
+    embed.set_image(url="attachment://pfp.png")
+
+    view = PfpResultView(ctx.author.id, description, processed)
+    sent = await ctx.send(embed=embed, file=file, view=view)
+    view.message = sent
+
+
 class HelpView(ui.View):
     def __init__(self, bot, author):
         super().__init__(timeout=300)
@@ -6121,9 +6364,6 @@ class HelpView(ui.View):
         self.message = None
         self.current_page = 1
 
-        # NEW: pages are now filtered by what the invoking user can actually
-        # use -- regular members no longer see Moderation/Warnings/Server
-        # Config/Bot Identity/Owner pages full of commands they can't run.
         general_pages = [
             self.get_utility_page,
             self.get_ai_page,
@@ -6133,6 +6373,7 @@ class HelpView(ui.View):
             self.get_relationships_page,
             self.get_reminders_page,
             self.get_private_channels_page,
+            self.get_story_page,
             self.get_new_features_page,
             self.get_games_page,
         ]
@@ -6295,6 +6536,15 @@ class HelpView(ui.View):
         embed.add_field(name="⚠️ Note", value="A true **Administrator** on the server can always see every channel -- that's a Discord platform limit, not something any bot can override.", inline=False)
         return embed
 
+    def get_story_page(self, embed):
+        embed.title = "📖 AI Roleplay Stories"
+        embed.description = "An interactive AI roleplay story, played out live in a thread."
+        embed.add_field(name="`?bnstory`", value="Starts a new story -- pick public/private, then genre(s) (Adventure, Romantic, Horror, Emotional, Fantasy, Fiction -- pick multiple to mix them), then a duration (`30m` to `2d`, minimum 30 minutes). The AI narrates and plays every other character; you play yourself by just typing in the thread.", inline=False)
+        embed.add_field(name="`?stallowsee @user`", value="[Story creator only, private stories] Lets someone view your private story thread.", inline=False)
+        embed.add_field(name="`?stallowwrite @user`", value="[Story creator only, private stories] Lets someone view AND write in your private story thread.", inline=False)
+        embed.add_field(name="When time's up", value="The AI wraps the story up with a real ending, then asks if you want to start another one (same thread) or be done (thread auto-deletes).", inline=False)
+        return embed
+
     def get_new_features_page(self, embed):
         embed.title = "✨ Unique Features"
         embed.description = "Stuff you won't find in most Discord bots."
@@ -6332,6 +6582,7 @@ class HelpView(ui.View):
         embed.title = "🤖 Bot Identity (Admins only)"
         embed.description = "Change the bot's actual profile -- no dev portal needed. ⚠️ These are global: they affect the bot in every server it's in, not just this one."
         embed.add_field(name="`?setpfp <url>` (or attach an image)", value="Change the bot's avatar.", inline=False)
+        embed.add_field(name="`?genpfp <description>`", value="AI-generates an image, auto-fits it to a square so nothing gets cropped, then lets you Set as PFP, ask for a change, or cancel. Works in DM too.", inline=False)
         embed.add_field(name="`?setactivity <playing|watching|listening|competing> <text>`", value="Change what shows next to the bot's name.", inline=False)
         embed.add_field(name="`?setabout <text>`", value="Change the bot's 'About Me' description (max 400 chars).", inline=False)
         return embed
