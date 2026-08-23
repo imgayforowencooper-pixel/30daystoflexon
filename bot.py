@@ -38,7 +38,7 @@ except ImportError:
 # Wrapped in try/except so a missing package doesn't crash the whole bot --
 # ?resizepfp just reports unavailable until Pillow is added to requirements.txt.
 try:
-    from PIL import Image
+    from PIL import Image, ImageFilter
     PFP_TOOLS_AVAILABLE = True
 except ImportError:
     PFP_TOOLS_AVAILABLE = False
@@ -6208,14 +6208,35 @@ async def story_allow_write(ctx, member: discord.Member):
 # the image's content, and it does NOT touch the bot's own avatar -- it's a
 # pure resize utility. Works the same in a server or in a DM.
 def process_avatar_image(image_bytes: bytes) -> bytes:
-    """Letterboxes the image onto a transparent SQUARE canvas instead of
-    letting Discord center-crop it into a square -- so nothing gets cut out
-    -- then downsizes if needed to stay well under Discord's avatar limits."""
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    """Fits the image into a square without cropping OR distorting it:
+    the original image is placed at its correct (untouched) aspect ratio,
+    scaled to fit entirely inside the square -- and the leftover space
+    around it is filled with a blurred, scaled-up copy of the SAME image
+    instead of a flat black/transparent background, so it doesn't look like
+    blank canvas was added. (The blurred fill layer is the only part that
+    gets cropped/stretched -- it's just a decorative backdrop, never the
+    actual subject.)"""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     w, h = img.size
     side = max(w, h)
-    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-    canvas.paste(img, ((side - w) // 2, (side - h) // 2), img)
+
+    # Blurred backdrop: scale the image up until it fully covers the square,
+    # crop the overflow, then blur and dim it slightly.
+    cover_scale = max(side / w, side / h)
+    bg = img.resize((max(1, round(w * cover_scale)), max(1, round(h * cover_scale))), Image.LANCZOS)
+    bg_w, bg_h = bg.size
+    left, top = (bg_w - side) // 2, (bg_h - side) // 2
+    bg = bg.crop((left, top, left + side, top + side))
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=max(8, int(side * 0.04))))
+    bg = Image.eval(bg, lambda px: int(px * 0.65))  # dim so the sharp foreground pops
+    canvas = bg.convert("RGBA")
+
+    # Foreground: the ORIGINAL image, full aspect ratio preserved, scaled to
+    # fit entirely inside the square -- never cropped, never stretched.
+    fit_scale = min(side / w, side / h)
+    fg = img.resize((max(1, round(w * fit_scale)), max(1, round(h * fit_scale))), Image.LANCZOS).convert("RGBA")
+    fg_w, fg_h = fg.size
+    canvas.paste(fg, ((side - fg_w) // 2, (side - fg_h) // 2), fg)
 
     MAX_SIDE = 1024
     if side > MAX_SIDE:
@@ -6245,8 +6266,9 @@ async def resize_pfp(ctx):
 
     file = discord.File(io.BytesIO(processed), filename="pfp_resized.png")
     await ctx.send(
-        "✅ Here's your image resized to fit Discord's square avatar shape -- nothing cropped, just "
-        "padded/scaled to fit. Download it and set it as your PFP.",
+        "✅ Here's your image fit to Discord's square avatar shape -- your original picture is untouched "
+        "(no cropping, no stretching), and the space around it is filled with a blurred version of the "
+        "same image instead of a blank background. Download it and set it as your PFP.",
         file=file
     )
 
@@ -6341,7 +6363,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?listhl`", value="List your highlight keywords (mods only).", inline=False)
         embed.add_field(name="`?steal <emoji>`", value="Clone an emoji from another server into this one.", inline=False)
         embed.add_field(name="`?schedule <movie> <MM/DD/YYYY> <HH:MM>`", value="Schedule a movie/event announcement.", inline=False)
-        embed.add_field(name="`?resizepfp` (attach an image)", value="Pads/resizes an attached image to fit Discord's square avatar shape without cropping anything, then sends it back for you to set as your own PFP. Works in DM too.", inline=False)
+        embed.add_field(name="`?resizepfp` (attach an image)", value="Fits an attached image into Discord's square avatar shape with no cropping and no stretching -- fills the leftover space with a blurred version of the same image instead of a blank background. Works in DM too.", inline=False)
         return embed
 
     def get_ai_page(self, embed):
