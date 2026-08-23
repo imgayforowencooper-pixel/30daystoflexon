@@ -33,16 +33,16 @@ except ImportError:
     FAMILY_TREE_AVAILABLE = False
     print("⚠️ matplotlib/networkx not installed -- ?familytree will be unavailable until they're added to requirements.txt.")
 
-# NEW: optional dependency for ?genpfp image resizing (letterbox-to-square so
-# nothing gets cropped when Discord forces the avatar into a square). Wrapped
-# in try/except so a missing package doesn't crash the whole bot -- ?genpfp
-# just reports unavailable until Pillow is added to requirements.txt.
+# NEW: optional dependency for ?resizepfp image resizing (letterbox-to-square
+# so nothing gets cropped when Discord forces the avatar into a square).
+# Wrapped in try/except so a missing package doesn't crash the whole bot --
+# ?resizepfp just reports unavailable until Pillow is added to requirements.txt.
 try:
     from PIL import Image
     PFP_TOOLS_AVAILABLE = True
 except ImportError:
     PFP_TOOLS_AVAILABLE = False
-    print("⚠️ Pillow not installed -- ?genpfp will be unavailable until it's added to requirements.txt.")
+    print("⚠️ Pillow not installed -- ?resizepfp will be unavailable until it's added to requirements.txt.")
 
 # NEW: Load variables from a .env file sitting next to bot.py.
 # Useful on hosts that don't expose an environment-variables UI.
@@ -6199,8 +6199,14 @@ async def story_allow_write(ctx, member: discord.Member):
 
 
 # --------------------------------------------------------
-# 🖼️ ?genpfp -- AI AVATAR GENERATOR (crop-free resize + modify loop)
+# 🖼️ ?resizepfp -- CROP-FREE IMAGE RESIZER
 # --------------------------------------------------------
+# Takes whatever image the user attaches and pads it onto a square canvas
+# (instead of stretching/cropping) so nothing in the picture gets cut off,
+# then hands the result back as a file for them to download and set as
+# their OWN Discord avatar. This does NOT generate or change anything about
+# the image's content, and it does NOT touch the bot's own avatar -- it's a
+# pure resize utility. Works the same in a server or in a DM.
 def process_avatar_image(image_bytes: bytes) -> bytes:
     """Letterboxes the image onto a transparent SQUARE canvas instead of
     letting Discord center-crop it into a square -- so nothing gets cut out
@@ -6219,141 +6225,30 @@ def process_avatar_image(image_bytes: bytes) -> bytes:
     canvas.save(buf, format="PNG")
     return buf.getvalue()
 
-def can_manage_bot_identity(user, guild: Optional[discord.Guild]) -> bool:
-    if guild is not None:
-        member = guild.get_member(user.id)
-        return bool(member and member.guild_permissions.administrator)
-    # DMs have no guild permissions to check against -- fall back to the same
-    # trusted-owner allowlist used elsewhere for global, identity-affecting DM commands.
-    return user.name.lower() in STATUS_COMMAND_OWNERS
+@bot.command(name="resizepfp", aliases=["gen"], help="Attach an image and this pads/resizes it to fit Discord's square avatar shape without cropping anything, then gives it back for you to set as your own PFP.")
+async def resize_pfp(ctx):
+    if not ctx.message.attachments:
+        return await ctx.send("❌ Attach an image with this command, e.g. `?resizepfp` + an image attached.")
 
-class PfpModifyModal(ui.Modal, title="Modify the Image"):
-    change_request = ui.TextInput(
-        label="What should change?",
-        placeholder="e.g. make the background purple, add glasses",
-        style=discord.TextStyle.paragraph,
-        max_length=300,
+    attachment = ctx.message.attachments[0]
+    if not (attachment.content_type and attachment.content_type.startswith("image/")):
+        return await ctx.send("❌ That attachment isn't an image.")
+
+    if not PFP_TOOLS_AVAILABLE:
+        return await ctx.send("❌ This feature needs `Pillow` added to the bot's `requirements.txt` -- ask whoever hosts the bot to add it and redeploy.")
+
+    raw_bytes = await attachment.read()
+    try:
+        processed = await asyncio.to_thread(process_avatar_image, raw_bytes)
+    except Exception as e:
+        return await ctx.send(f"❌ Couldn't process that image: {e}")
+
+    file = discord.File(io.BytesIO(processed), filename="pfp_resized.png")
+    await ctx.send(
+        "✅ Here's your image resized to fit Discord's square avatar shape -- nothing cropped, just "
+        "padded/scaled to fit. Download it and set it as your PFP.",
+        file=file
     )
-
-    def __init__(self, result_view: "PfpResultView"):
-        super().__init__()
-        self.result_view = result_view
-
-    async def on_submit(self, interaction: Interaction):
-        await interaction.response.defer()
-        new_prompt = f"{self.result_view.prompt}\n\nApply this change to the image: {self.change_request.value}"
-        raw_bytes = await asyncio.to_thread(generate_gemini_image, new_prompt)
-        if not raw_bytes:
-            return await interaction.followup.send("❌ Couldn't generate that -- try rephrasing the change.", ephemeral=True)
-
-        processed = raw_bytes
-        if PFP_TOOLS_AVAILABLE:
-            try:
-                processed = await asyncio.to_thread(process_avatar_image, raw_bytes)
-            except Exception as e:
-                print(f"⚠️ Avatar resize failed, using raw image: {e}")
-
-        new_view = PfpResultView(self.result_view.author_id, new_prompt, processed)
-        embed = discord.Embed(
-            title="🖼️ Updated Image",
-            description="Here's the modified version -- set it as the bot's PFP, tweak it again, or cancel.",
-            color=discord.Color.blurple()
-        )
-        file = discord.File(io.BytesIO(processed), filename="pfp.png")
-        embed.set_image(url="attachment://pfp.png")
-        sent = await interaction.followup.send(embed=embed, file=file, view=new_view)
-        new_view.message = sent
-
-class PfpResultView(ui.View):
-    def __init__(self, author_id: int, prompt: str, image_bytes: bytes):
-        super().__init__(timeout=300)
-        self.author_id = author_id
-        self.prompt = prompt
-        self.image_bytes = image_bytes
-        self.message = None
-
-    async def on_timeout(self):
-        for child in self.children:
-            child.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                pass
-
-    async def _check(self, interaction: Interaction) -> bool:
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("Only the person who generated this can use these buttons.", ephemeral=True)
-            return False
-        return True
-
-    @ui.button(label="✅ Set as PFP", style=discord.ButtonStyle.success)
-    async def set_pfp(self, interaction: Interaction, button: ui.Button):
-        if not await self._check(interaction):
-            return
-        await interaction.response.defer()
-        try:
-            await bot.user.edit(avatar=self.image_bytes)
-        except discord.HTTPException as e:
-            return await interaction.followup.send(
-                f"❌ Discord rejected the avatar change: {e}. (Avatar changes are rate-limited to roughly twice per hour.)",
-                ephemeral=True
-            )
-        for child in self.children:
-            child.disabled = True
-        await interaction.message.edit(view=self)
-        await interaction.followup.send("✅ Bot avatar updated! (This changes it everywhere the bot is added, not just here.)")
-
-    @ui.button(label="✏️ Modify", style=discord.ButtonStyle.primary)
-    async def modify(self, interaction: Interaction, button: ui.Button):
-        if not await self._check(interaction):
-            return
-        await interaction.response.send_modal(PfpModifyModal(self))
-
-    @ui.button(label="❌ Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: Interaction, button: ui.Button):
-        if not await self._check(interaction):
-            return
-        for child in self.children:
-            child.disabled = True
-        await interaction.response.edit_message(view=self)
-
-@bot.command(name="genpfp", usage="<description>", help="[Admins only, works in DM too] AI-generates an image, auto-fits it to Discord's avatar boundaries with nothing cropped, then lets you set it as the bot's PFP or ask for changes.")
-async def generate_pfp(ctx, *, description: str):
-    if not can_manage_bot_identity(ctx.author, ctx.guild):
-        return await ctx.send("❌ You're not permitted to use this command." if ctx.guild is None else "❌ You need **Administrator** permission to use this.")
-
-    if gemini_client is None:
-        return await ctx.send("❌ Image generation isn't configured -- `GEMINI_API_KEY` needs to be set.")
-
-    async with ctx.typing():
-        raw_bytes = await asyncio.to_thread(generate_gemini_image, description)
-        if not raw_bytes:
-            return await ctx.send("❌ Couldn't generate an image for that description, try rephrasing it.")
-
-        processed = raw_bytes
-        note = ""
-        if PFP_TOOLS_AVAILABLE:
-            try:
-                processed = await asyncio.to_thread(process_avatar_image, raw_bytes)
-                note = " (auto-fit to a square so nothing gets cropped)"
-            except Exception as e:
-                print(f"⚠️ Avatar resize failed, using raw image: {e}")
-                note = " (⚠️ couldn't auto-resize -- Discord may crop this one)"
-        else:
-            note = " (⚠️ Pillow isn't installed -- add it to requirements.txt for auto-resize; Discord may crop this one)"
-
-    embed = discord.Embed(
-        title="🖼️ Generated Image",
-        description=f"Here's your image{note}. Set it as the bot's avatar, ask for a change, or cancel.",
-        color=discord.Color.blurple()
-    )
-    file = discord.File(io.BytesIO(processed), filename="pfp.png")
-    embed.set_image(url="attachment://pfp.png")
-
-    view = PfpResultView(ctx.author.id, description, processed)
-    sent = await ctx.send(embed=embed, file=file, view=view)
-    view.message = sent
 
 
 class HelpView(ui.View):
@@ -6446,6 +6341,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?listhl`", value="List your highlight keywords (mods only).", inline=False)
         embed.add_field(name="`?steal <emoji>`", value="Clone an emoji from another server into this one.", inline=False)
         embed.add_field(name="`?schedule <movie> <MM/DD/YYYY> <HH:MM>`", value="Schedule a movie/event announcement.", inline=False)
+        embed.add_field(name="`?resizepfp` (attach an image)", value="Pads/resizes an attached image to fit Discord's square avatar shape without cropping anything, then sends it back for you to set as your own PFP. Works in DM too.", inline=False)
         return embed
 
     def get_ai_page(self, embed):
@@ -6582,7 +6478,7 @@ class HelpView(ui.View):
         embed.title = "🤖 Bot Identity (Admins only)"
         embed.description = "Change the bot's actual profile -- no dev portal needed. ⚠️ These are global: they affect the bot in every server it's in, not just this one."
         embed.add_field(name="`?setpfp <url>` (or attach an image)", value="Change the bot's avatar.", inline=False)
-        embed.add_field(name="`?genpfp <description>`", value="AI-generates an image, auto-fits it to a square so nothing gets cropped, then lets you Set as PFP, ask for a change, or cancel. Works in DM too.", inline=False)
+
         embed.add_field(name="`?setactivity <playing|watching|listening|competing> <text>`", value="Change what shows next to the bot's name.", inline=False)
         embed.add_field(name="`?setabout <text>`", value="Change the bot's 'About Me' description (max 400 chars).", inline=False)
         return embed
