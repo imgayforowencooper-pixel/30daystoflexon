@@ -92,8 +92,11 @@ GROQ_TEXT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "l
 GROQ_VISION_REASONING_KWARGS = {"reasoning_effort": "none", "reasoning_format": "hidden"}  # BUG FIX: include_reasoning + reasoning_format together = 400 invalid_request_error, Groq rejects the combo
 # NEW: qwen3.6-27b for chat -- deliberately just reasoning_effort, no
 # include_reasoning/reasoning_format, to steer clear of the same 400 error
-# noted above for the vision kwargs.
-GROQ_CHAT_REASONING_KWARGS = {"reasoning_effort": "low"}
+# noted above for the vision kwargs. IMPORTANT: unlike gpt-oss models,
+# qwen3.6-27b only accepts reasoning_effort of "none" or "default" -- "low"
+# 400s on it ({"message": "`reasoning_effort` must be one of `none` or
+# `default`"}).
+GROQ_CHAT_REASONING_KWARGS = {"reasoning_effort": "none"}
 
 # Create the client and start a chat session
 def get_groq_text(prompt):
