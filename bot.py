@@ -63,19 +63,21 @@ SAFETY_SETTINGS = [
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 GROQ_TEXT_MODEL = "openai/gpt-oss-120b"  # used by everything except ?talk/?bnstory: ?vibecheck, ?roast, riddles, ?rate fallback text, etc.
-# UPDATED (fix for Groq's 08/16/26 shutdown of llama-3.3-70b-versatile):
-# ?talk (and the new ?bnstory roleplay) were pinned to llama-3.3-70b-versatile
-# specifically for its personality/tone -- including handling flirty/romantic
-# roleplay -- but Groq retired that model on 08/16/26. Groq's own migration
-# guidance points everyone toward openai/gpt-oss-120b, but that's OpenAI's
-# open-weight model and it's noticeably more locked-down for romantic/mature
-# roleplay than Llama-family models were, which broke ?bnstory's romantic
-# genre and made ?talk feel flatter. moonshotai/kimi-k2-instruct-0905 (Kimi
-# K2) is the better fit here: strong general-purpose chat AND much less
-# filtered for flirty/creative roleplay, closer to how llama-3.3-70b-versatile
-# used to behave. It is NOT a reasoning model, so (unlike GROQ_TEXT_MODEL/
-# GROQ_VISION_MODEL below) it needs no reasoning-suppression kwargs.
-GROQ_CHAT_MODEL = "moonshotai/kimi-k2-instruct-0905"
+# UPDATED (fix for Groq's 08/16/26 shutdown of llama-3.3-70b-versatile, take
+# 2): ?talk/?bnstory were pinned to llama-3.3-70b-versatile for its
+# personality/flirty-roleplay tone. moonshotai/kimi-k2-instruct-0905 was
+# tried as a replacement, but Groq deprecated it back on 03/23/26 in favor of
+# openai/gpt-oss-120b -- it 404s with model_not_found on current accounts.
+# As of 06/17/26 Groq also retired llama-3.1-8b-instant, qwen/qwen3-32b, and
+# meta-llama/llama-4-scout, funneling almost everything into openai/gpt-oss-
+# 120b/20b. Of what's actually still live on Groq, qwen/qwen3.6-27b (same
+# model GROQ_VISION_MODEL already uses) is the closest fit -- a real
+# general-purpose chat model, and noticeably less locked-down for flirty/
+# romantic roleplay than OpenAI's gpt-oss models. It IS a reasoning model, so
+# it needs reasoning_effort suppressed like the others below (but NOT
+# combined with reasoning_format, which is the specific combo that 400s --
+# see the GROQ_VISION_REASONING_KWARGS note just below).
+GROQ_CHAT_MODEL = "qwen/qwen3.6-27b"
 GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- could change/move without much notice, but it's the only vision option Groq currently offers
 
 # BUG FIX: both GROQ_TEXT_MODEL and GROQ_VISION_MODEL are "reasoning" models
@@ -88,11 +90,10 @@ GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- cou
 # return the final answer.
 GROQ_TEXT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "low"}
 GROQ_VISION_REASONING_KWARGS = {"reasoning_effort": "none", "reasoning_format": "hidden"}  # BUG FIX: include_reasoning + reasoning_format together = 400 invalid_request_error, Groq rejects the combo
-# NEW: kimi-k2-instruct-0905 is NOT a reasoning model, so there's nothing to
-# suppress here -- this stays an empty dict (kept as a variable, rather than
-# removing the **GROQ_CHAT_REASONING_KWARGS calls below, so switching
-# GROQ_CHAT_MODEL back to a reasoning model later is a one-line change).
-GROQ_CHAT_REASONING_KWARGS = {}
+# NEW: qwen3.6-27b for chat -- deliberately just reasoning_effort, no
+# include_reasoning/reasoning_format, to steer clear of the same 400 error
+# noted above for the vision kwargs.
+GROQ_CHAT_REASONING_KWARGS = {"reasoning_effort": "low"}
 
 # Create the client and start a chat session
 def get_groq_text(prompt):
