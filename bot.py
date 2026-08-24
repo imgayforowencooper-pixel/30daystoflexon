@@ -62,23 +62,20 @@ SAFETY_SETTINGS = [
 # Groq for Fast Text (Riddles, Poems, Chat)
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
-# UPDATED: llama-3.3-70b-versatile is being shut down by Groq on 08/16/26.
-# openai/gpt-oss-120b is Groq's official recommended replacement for it, and
-# is what everything EXCEPT ?talk uses (?vibecheck, ?roast, riddles, etc).
-# qwen/qwen3.6-27b is Groq's current vision-capable model -- lets ?rate and
-# auto-caption run on Groq (same key, much higher free-tier limits) instead
-# of Gemini, which was hitting its 20-requests/day free cap.
-GROQ_TEXT_MODEL = "openai/gpt-oss-120b"
+GROQ_TEXT_MODEL = "openai/gpt-oss-120b"  # used by everything except ?talk/?bnstory: ?vibecheck, ?roast, riddles, ?rate fallback text, etc.
 # UPDATED (fix for Groq's 08/16/26 shutdown of llama-3.3-70b-versatile):
 # ?talk (and the new ?bnstory roleplay) were pinned to llama-3.3-70b-versatile
-# specifically for its personality/tone, but Groq retired that model on
-# 08/16/26. Per Groq's own migration guidance for llama-3.3-70b-versatile
-# (console.groq.com/docs/deprecations), the recommended replacement is
-# openai/gpt-oss-120b -- same as GROQ_TEXT_MODEL. Since gpt-oss-120b is a
-# reasoning model, GROQ_CHAT_REASONING_KWARGS below (mirrors the fix already
-# applied to GROQ_TEXT_MODEL) is required or its internal chain-of-thought
-# leaks into .content, the same bug that used to hit ?rate/auto-caption.
-GROQ_CHAT_MODEL = "openai/gpt-oss-120b"
+# specifically for its personality/tone -- including handling flirty/romantic
+# roleplay -- but Groq retired that model on 08/16/26. Groq's own migration
+# guidance points everyone toward openai/gpt-oss-120b, but that's OpenAI's
+# open-weight model and it's noticeably more locked-down for romantic/mature
+# roleplay than Llama-family models were, which broke ?bnstory's romantic
+# genre and made ?talk feel flatter. moonshotai/kimi-k2-instruct-0905 (Kimi
+# K2) is the better fit here: strong general-purpose chat AND much less
+# filtered for flirty/creative roleplay, closer to how llama-3.3-70b-versatile
+# used to behave. It is NOT a reasoning model, so (unlike GROQ_TEXT_MODEL/
+# GROQ_VISION_MODEL below) it needs no reasoning-suppression kwargs.
+GROQ_CHAT_MODEL = "moonshotai/kimi-k2-instruct-0905"
 GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- could change/move without much notice, but it's the only vision option Groq currently offers
 
 # BUG FIX: both GROQ_TEXT_MODEL and GROQ_VISION_MODEL are "reasoning" models
@@ -91,11 +88,11 @@ GROQ_VISION_MODEL = "qwen/qwen3.6-27b"  # Groq marks this a preview model -- cou
 # return the final answer.
 GROQ_TEXT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "low"}
 GROQ_VISION_REASONING_KWARGS = {"reasoning_effort": "none", "reasoning_format": "hidden"}  # BUG FIX: include_reasoning + reasoning_format together = 400 invalid_request_error, Groq rejects the combo
-# NEW: same reasoning-suppression fix, applied to GROQ_CHAT_MODEL now that it
-# also points at a reasoning model (see UPDATED note above). A touch higher
-# effort than the other two ("low" instead of "none") since ?talk/?bnstory
-# benefit from a bit more coherence than a one-shot caption/rating does.
-GROQ_CHAT_REASONING_KWARGS = {"include_reasoning": False, "reasoning_effort": "low"}
+# NEW: kimi-k2-instruct-0905 is NOT a reasoning model, so there's nothing to
+# suppress here -- this stays an empty dict (kept as a variable, rather than
+# removing the **GROQ_CHAT_REASONING_KWARGS calls below, so switching
+# GROQ_CHAT_MODEL back to a reasoning model later is a one-line change).
+GROQ_CHAT_REASONING_KWARGS = {}
 
 # Create the client and start a chat session
 def get_groq_text(prompt):
