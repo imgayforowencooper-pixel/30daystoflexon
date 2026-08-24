@@ -1204,8 +1204,13 @@ async def random_roast_loop():
     """Runs every 6 hours, independently for every server the bot is in --
     picks a random recent chatter in that server's most active channel and
     fires off a genuinely savage AI roast based on their ACTUAL recent
-    messages. No opt-out -- every member is fair game."""
+    messages. UPDATED: mods can now turn this off per-server with
+    ?disableroast (see the command below) -- servers that have done so are
+    skipped entirely here."""
     for guild in bot.guilds:
+        if server_config.get(str(guild.id), {}).get("random_roast_disabled"):
+            continue
+
         channel = await find_most_active_channel(guild)
         if not channel:
             continue
@@ -4042,6 +4047,32 @@ async def list_talk_channels(ctx):
     await ctx.send(embed=embed)
 
 # --------------------------------------------------------
+# 💀 RANDOM AMBIENT ROAST TOGGLE (Mods only)
+# --------------------------------------------------------
+@bot.command(name="disableroast", help="[Mods only] Turns off the automatic random roast (posted every ~6 hours) on this server.")
+@commands.has_permissions(manage_guild=True)
+async def disable_random_roast(ctx):
+    gid = str(ctx.guild.id)
+    server_config.setdefault(gid, {})
+    if server_config[gid].get("random_roast_disabled"):
+        return await ctx.send("❌ The random roast is already turned off on this server.")
+    server_config[gid]["random_roast_disabled"] = True
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send("🔇 Random roast turned **off** for this server. Use `?enableroast` to turn it back on.")
+    await send_mod_log(ctx.guild, "Random Roast Disabled", "The automatic ~6-hourly random roast has been turned off for this server.", ctx.author)
+
+@bot.command(name="enableroast", help="[Mods only] Turns the automatic random roast back on for this server.")
+@commands.has_permissions(manage_guild=True)
+async def enable_random_roast(ctx):
+    gid = str(ctx.guild.id)
+    if not server_config.get(gid, {}).get("random_roast_disabled"):
+        return await ctx.send("❌ The random roast is already turned on for this server.")
+    server_config[gid]["random_roast_disabled"] = False
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send("🔊 Random roast turned back **on** for this server -- expect one every ~6 hours again.")
+    await send_mod_log(ctx.guild, "Random Roast Enabled", "The automatic ~6-hourly random roast has been turned back on for this server.", ctx.author)
+
+# --------------------------------------------------------
 # 🔒 PRIVATE MEMBER CHANNELS (?createpvtchannel)
 # --------------------------------------------------------
 MAX_PRIVATE_CHANNELS_PER_USER = 3
@@ -6473,7 +6504,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?confess <message>`", value="Posts your message anonymously in the confessions channel -- AI-screened for safety first. Works in a server channel, or DM the bot directly. Requires a mod to run `?setchannel confessions #channel` once.", inline=False)
         embed.add_field(name="Auto-Eulogy", value="When someone leaves for good, an AI-written send-off based on their real stats posts automatically -- requires `?setchannel eulogy #channel`.", inline=False)
         embed.add_field(name="Weekly Digest DM", value="Every active member gets their own AI-written personal recap DMed to them when the weekly leaderboard resets. Opt out with `?digestoptout` (back in with `?digestoptin`).", inline=False)
-        embed.add_field(name="Random Ambient Roast", value="Every 6 hours, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No opt-out -- everyone's fair game.", inline=False)
+        embed.add_field(name="Random Ambient Roast", value="Every 6 hours, on every server independently, the bot picks a random recent chatter in the most active channel and posts a savage, unprompted AI roast grounded in their real messages. No per-user opt-out, but mods can turn it off server-wide with `?disableroast`.", inline=False)
         embed.add_field(name="True Global Rarity", value="`?badges` now shows how many people across EVERY server this bot is in have ever earned each badge -- not just this server.", inline=False)
         return embed
 
@@ -6521,6 +6552,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?triggertransfer #source #destination` / `?removetriggertransfer #source`", value="Triggers typed in #source post their response in #destination instead.", inline=False)
         embed.add_field(name="`?restricttalk #channel` / `?unrestricttalk #channel`", value="Whitelist which channels `?talk` can be used in. If none whitelisted, it works everywhere.", inline=False)
         embed.add_field(name="`?listtalkchannels`", value="Shows the current `?talk` channel whitelist.", inline=False)
+        embed.add_field(name="`?disableroast` / `?enableroast`", value="Turns the automatic ~6-hourly random roast off/on for this server.", inline=False)
         return embed
 
     @ui.button(label="<", style=discord.ButtonStyle.primary)
