@@ -5354,6 +5354,169 @@ async def cursed_combo(ctx, user1: discord.Member = None, user2: discord.Member 
     await ctx.send(embed=embed)
 
 # --------------------------------------------------------
+# 🤔 WOULD YOU RATHER
+# --------------------------------------------------------
+@bot.command(name="wyr", help="AI-generated 'Would You Rather' -- react 🅰️ or 🅱️ to vote.")
+async def would_you_rather(ctx):
+    prompt = (
+        "Generate one fun, creative 'Would You Rather' question for a Discord server game. "
+        "Reply in EXACTLY this format, nothing else:\n"
+        "A: <first option>\nB: <second option>\n"
+        "Keep each option to one short, punchy sentence -- no numbering, no extra commentary, "
+        "make the two options genuinely hard to choose between."
+    )
+    try:
+        result = await asyncio.to_thread(get_groq_text, prompt)
+    except Exception as e:
+        print(f"🚨 WYR error: {e}")
+        return await ctx.send("❌ Couldn't come up with one right now, try again in a bit.")
+
+    a_match = re.search(r"A:\s*(.+)", result)
+    b_match = re.search(r"B:\s*(.+)", result)
+    option_a = a_match.group(1).strip() if a_match else None
+    option_b = b_match.group(1).strip() if b_match else None
+    if not option_a or not option_b:
+        lines = [l.strip() for l in result.strip().split("\n") if l.strip()]
+        if len(lines) >= 2:
+            option_a, option_b = lines[0], lines[1]
+        else:
+            return await ctx.send("❌ Couldn't parse a question that time, try again.")
+
+    embed = discord.Embed(
+        title="🤔 Would You Rather...",
+        description=f"🅰️ **{truncate_text(option_a, 200)}**\n\n**...OR...**\n\n🅱️ **{truncate_text(option_b, 200)}**",
+        color=discord.Color.blurple()
+    )
+    embed.set_footer(text=f"Asked by {ctx.author.display_name} -- react to vote!")
+    msg = await ctx.send(embed=embed)
+    try:
+        await msg.add_reaction("🅰️")
+        await msg.add_reaction("🅱️")
+    except discord.Forbidden:
+        print("⚠️ Missing permission to add reactions for ?wyr.")
+
+# --------------------------------------------------------
+# 🎯 TRUTH OR DARE
+# --------------------------------------------------------
+class TruthOrDareView(ui.View):
+    def __init__(self, target: discord.Member):
+        super().__init__(timeout=60)
+        self.target = target
+        self.message = None
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content=f"⌛ {self.target.mention} didn't choose in time.", view=self)
+            except Exception:
+                pass
+
+    async def _check(self, interaction: Interaction) -> bool:
+        if interaction.user.id != self.target.id:
+            await interaction.response.send_message("This isn't your turn to choose!", ephemeral=True)
+            return False
+        return True
+
+    @ui.button(label="Truth", style=discord.ButtonStyle.primary, emoji="🗣️")
+    async def truth(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.defer()
+        prompt = (
+            "Generate one fun, lighthearted 'truth' question for a game of Truth or Dare on a Discord "
+            "server -- nothing explicit, invasive, or genuinely uncomfortable. Output only the question, "
+            "nothing else."
+        )
+        try:
+            text = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception:
+            text = "What's the most embarrassing thing that's happened to you in the last year?"
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+        embed = discord.Embed(title=f"🗣️ Truth for {self.target.display_name}", description=truncate_text(text.strip(), 500), color=discord.Color.blue())
+        await interaction.followup.send(embed=embed)
+
+    @ui.button(label="Dare", style=discord.ButtonStyle.danger, emoji="🔥")
+    async def dare(self, interaction: Interaction, button: ui.Button):
+        if not await self._check(interaction):
+            return
+        await interaction.response.defer()
+        prompt = (
+            "Generate one fun, harmless, easy-to-actually-do 'dare' challenge for a game of Truth or Dare "
+            "on a Discord server -- text-based things only (e.g. typing in all caps for a few messages, "
+            "sending an emoji-only story, using a silly nickname for 10 minutes), nothing offline, unsafe, "
+            "or explicit. Output only the dare, nothing else."
+        )
+        try:
+            text = await asyncio.to_thread(get_groq_text, prompt)
+        except Exception:
+            text = "Type your next 3 messages using only emojis."
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+        embed = discord.Embed(title=f"🔥 Dare for {self.target.display_name}", description=truncate_text(text.strip(), 500), color=discord.Color.red())
+        await interaction.followup.send(embed=embed)
+
+@bot.command(name="truthordare", aliases=["tod"], usage="[@user]", help="Truth or Dare -- pick a target (defaults to yourself), they choose Truth or Dare, and the AI generates one.")
+async def truth_or_dare(ctx, member: discord.Member = None):
+    target = member or ctx.author
+    if target.bot:
+        return await ctx.send("❌ Can't play Truth or Dare with a bot.")
+    embed = discord.Embed(
+        title="🎯 Truth or Dare!",
+        description=f"{target.mention}, choose your fate...",
+        color=discord.Color.gold()
+    )
+    view = TruthOrDareView(target)
+    view.message = await ctx.send(embed=embed, view=view)
+
+# --------------------------------------------------------
+# 🆚 WHO WOULD YOU RATHER (picks two random members)
+# --------------------------------------------------------
+@bot.command(name="whowouldyou", aliases=["wwy"], help="Picks two random server members and asks an AI-generated 'who would you rather...' question about them -- react 🅰️ or 🅱️ to vote.")
+async def who_would_you(ctx):
+    members_pool = [m for m in ctx.guild.members if not m.bot]
+    if len(members_pool) < 2:
+        return await ctx.send("📭 Not enough members here to play this yet.")
+
+    user_a, user_b = random.sample(members_pool, 2)
+    prompt = (
+        f"Generate one short, funny, harmless 'who would you rather...' comparison question for a Discord "
+        f"game, meant to compare two (unnamed) people. Something in the style of 'who would survive a "
+        f"zombie apocalypse longer', 'who would win a dance-off', or 'who's more likely to become a "
+        f"millionaire'. Keep it playful, silly, and non-offensive -- nothing about real personal traits, "
+        f"just a fun hypothetical scenario. Output ONLY the question itself, phrased generically without "
+        f"naming anyone (e.g. 'who would survive a zombie apocalypse longer?'), nothing else."
+    )
+    try:
+        question = await asyncio.to_thread(get_groq_text, prompt)
+    except Exception as e:
+        print(f"🚨 whowouldyou error: {e}")
+        question = "who would win in a staring contest?"
+
+    embed = discord.Embed(
+        title="🆚 Who Would You Rather...",
+        description=f"**{truncate_text(question.strip(), 200)}**\n\n🅰️ {user_a.mention}\n🅱️ {user_b.mention}",
+        color=discord.Color.orange()
+    )
+    embed.set_footer(text="React to vote!")
+    msg = await ctx.send(embed=embed)
+    try:
+        await msg.add_reaction("🅰️")
+        await msg.add_reaction("🅱️")
+    except discord.Forbidden:
+        print("⚠️ Missing permission to add reactions for ?whowouldyou.")
+
+# --------------------------------------------------------
 # 📸 CAPTION BATTLE
 # --------------------------------------------------------
 active_caption_battles = {}
@@ -6520,6 +6683,9 @@ class HelpView(ui.View):
         embed.add_field(name="`?datingshow`", value="AI picks 3 random unmarried members and generates a silly 'who would you pick' scenario.", inline=False)
         embed.add_field(name="`?cursedcombo [user1] [user2]`", value="Mashes two members + a random scenario into an absurd AI short story.", inline=False)
         embed.add_field(name="`?captionbattle` / `?submitcaption <text>`", value="Bot posts a weird AI image -- submit captions, then chat votes on the winner.", inline=False)
+        embed.add_field(name="`?wyr`", value="AI-generated 'Would You Rather' -- react 🅰️ or 🅱️ to vote.", inline=False)
+        embed.add_field(name="`?truthordare` (`?tod`) `[@user]`", value="Truth or Dare -- the target picks Truth or Dare via buttons, AI generates one.", inline=False)
+        embed.add_field(name="`?whowouldyou` (`?wwy`)", value="Picks two random server members and asks an AI 'who would you rather...' question about them -- react 🅰️ or 🅱️ to vote.", inline=False)
         return embed
 
     def get_owner_page(self, embed):
