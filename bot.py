@@ -3392,6 +3392,159 @@ async def unlock(ctx):
     await ctx.send("🔓 Channel unlocked.")
     await send_mod_log(ctx.guild, "Channel Unlocked", f"Channel: {ctx.channel.mention}", ctx.author)
 
+# --------------------------------------------------------
+# 🔒 JAIL SYSTEM (?jail / ?unjail)
+# --------------------------------------------------------
+# A jailed member gets a "🔒 Jailed" role that's denied view access on every
+# channel EXCEPT the one configured with ?setjailchannel -- so they can't see
+# or type anywhere else (text or voice) on the server, only that one channel.
+# The bot only manages the Jailed role's own access; it never touches other
+# roles/members' permissions on the jail channel, so set that channel up
+# yourself (hidden from @everyone, visible to your mod role) the same way
+# you would any other mod-only channel -- the bot's overwrite just adds the
+# Jailed role on top of whatever you've already configured there.
+JAIL_ROLE_NAME = "🔒 Jailed"
+
+async def get_or_create_jail_role(guild: discord.Guild) -> Optional[discord.Role]:
+    role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    if role:
+        return role
+    try:
+        return await guild.create_role(
+            name=JAIL_ROLE_NAME, color=discord.Color.dark_grey(),
+            permissions=discord.Permissions.none(),
+            reason="Auto-created for the jail system (?jail/?unjail)"
+        )
+    except discord.Forbidden:
+        return None
+
+async def apply_jail_overwrites(guild: discord.Guild, jail_role: discord.Role, jail_channel_id: str):
+    """Loops every channel in the server and denies the Jailed role view/send/
+    connect access, except the configured jail channel where it's explicitly
+    granted view+send. Run once from ?setjailchannel (and again automatically
+    whenever a new channel is created, via on_guild_channel_create below) --
+    NOT on every single ?jail, since looping every channel per-jail would be
+    needlessly slow/rate-limit-risky on larger servers."""
+    for channel in guild.channels:
+        try:
+            if str(channel.id) == jail_channel_id:
+                await channel.set_permissions(jail_role, view_channel=True, send_messages=True, read_message_history=True, reason="Jail system setup")
+            else:
+                await channel.set_permissions(jail_role, view_channel=False, send_messages=False, connect=False, reason="Jail system setup")
+        except discord.Forbidden:
+            print(f"⚠️ Missing permission to set jail overwrites on channel {channel.name} ({channel.id}) in {guild.name}.")
+        except Exception as e:
+            print(f"⚠️ Failed to set jail overwrite on channel {channel.id}: {e}")
+
+@bot.command(name="setjailchannel", usage="#channel", help="[Mods only] Sets the jail channel and locks the Jailed role out of every other channel (text + voice) on the server.")
+@commands.has_permissions(manage_guild=True)
+@commands.bot_has_permissions(manage_roles=True, manage_channels=True)
+async def set_jail_channel(ctx, channel: discord.TextChannel):
+    gid = str(ctx.guild.id)
+    server_config.setdefault(gid, {})["jail_channel_id"] = str(channel.id)
+    save_data(server_config, SERVER_CONFIG_FILE)
+
+    role = await get_or_create_jail_role(ctx.guild)
+    if not role:
+        return await ctx.send("❌ Couldn't create the Jailed role -- I need **Manage Roles** permission.")
+
+    await ctx.send(f"⚙️ Setting up jail permissions across every channel for {channel.mention} -- this may take a moment on larger servers...")
+    async with ctx.typing():
+        await apply_jail_overwrites(ctx.guild, role, str(channel.id))
+
+    await ctx.send(
+        f"✅ Jail channel set to {channel.mention}. Anyone with the **{JAIL_ROLE_NAME}** role can now only "
+        f"see/type there -- everywhere else (including voice channels) is hidden from them.\n"
+        f"⚠️ I only manage the Jailed role's own access -- make sure {channel.mention}'s other permissions "
+        f"(hidden from regular members, visible to your mod role) are set up the way you want, the same as "
+        f"any other mod-only channel."
+    )
+    await send_mod_log(ctx.guild, "Jail Channel Configured", f"**Channel:** {channel.mention}", ctx.author)
+
+@bot.command(name="jail", usage="@user [reason]", help="[Mods only] Jails a member -- they can only see/type in the configured jail channel until ?unjail.")
+@commands.has_permissions(moderate_members=True)
+@commands.bot_has_permissions(manage_roles=True)
+async def jail_member(ctx, member: discord.Member, *, reason: str = "No reason provided"):
+    gid = str(ctx.guild.id)
+    jail_channel_id = server_config.get(gid, {}).get("jail_channel_id")
+    if not jail_channel_id:
+        return await ctx.send("❌ No jail channel configured yet. A mod needs to run `?setjailchannel #channel` first.")
+    if member.id == ctx.author.id:
+        return await ctx.send("❌ You can't jail yourself!")
+    if member.bot:
+        return await ctx.send("❌ Can't jail a bot.")
+    if ctx.author.top_role <= member.top_role and ctx.guild.owner_id != ctx.author.id:
+        return await ctx.send("❌ You can't jail someone with a higher or equal role.")
+
+    role = discord.utils.get(ctx.guild.roles, name=JAIL_ROLE_NAME)
+    if not role:
+        return await ctx.send("❌ The Jailed role doesn't exist yet -- a mod needs to run `?setjailchannel #channel` first.")
+    if role in member.roles:
+        return await ctx.send(f"❌ {member.display_name} is already jailed.")
+
+    try:
+        await member.add_roles(role, reason=f"Jailed by {ctx.author}: {reason}")
+    except discord.Forbidden:
+        return await ctx.send("❌ I can't assign that role -- my role needs to be positioned above the Jailed role and above this member's highest role.")
+
+    if member.voice and member.voice.channel:
+        try:
+            await member.move_to(None, reason="Jailed -- removed from voice")
+        except Exception:
+            pass
+
+    jail_channel = ctx.guild.get_channel(int(jail_channel_id))
+    embed = discord.Embed(
+        title="🔒 Member Jailed",
+        description=f"{member.mention} has been jailed" + (f" -- see {jail_channel.mention}" if jail_channel else "") + ".",
+        color=discord.Color.dark_grey()
+    )
+    embed.add_field(name="Reason", value=reason, inline=False)
+    await ctx.send(embed=embed)
+
+    try:
+        await member.send(f"🔒 You've been jailed in **{ctx.guild.name}**. Reason: {reason}\nYou can only see/type in the jail channel until a moderator unjails you.")
+    except Exception:
+        pass
+
+    await send_mod_log(ctx.guild, "Member Jailed", f"**User:** {member.mention} ({member.id})\n**Reason:** {reason}", ctx.author)
+
+@bot.command(name="unjail", usage="@user", help="[Mods only] Releases a jailed member.")
+@commands.has_permissions(moderate_members=True)
+@commands.bot_has_permissions(manage_roles=True)
+async def unjail_member(ctx, member: discord.Member):
+    role = discord.utils.get(ctx.guild.roles, name=JAIL_ROLE_NAME)
+    if not role or role not in member.roles:
+        return await ctx.send(f"❌ {member.display_name} isn't currently jailed.")
+    try:
+        await member.remove_roles(role, reason=f"Unjailed by {ctx.author}")
+    except discord.Forbidden:
+        return await ctx.send("❌ I don't have permission to remove that role.")
+
+    await ctx.send(f"🔓 {member.mention} has been released from jail.")
+    try:
+        await member.send(f"🔓 You've been released from jail in **{ctx.guild.name}**.")
+    except Exception:
+        pass
+    await send_mod_log(ctx.guild, "Member Unjailed", f"**User:** {member.mention} ({member.id})", ctx.author)
+
+# NEW: keeps newly-created channels locked for the Jailed role automatically,
+# so a mod doesn't have to re-run ?setjailchannel every time the server adds
+# a channel.
+@bot.event
+async def on_guild_channel_create(channel):
+    guild = channel.guild
+    jail_channel_id = server_config.get(str(guild.id), {}).get("jail_channel_id")
+    if not jail_channel_id or str(channel.id) == jail_channel_id:
+        return
+    role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    if not role:
+        return
+    try:
+        await channel.set_permissions(role, view_channel=False, send_messages=False, connect=False, reason="Jail system -- auto-lock new channel")
+    except Exception as e:
+        print(f"⚠️ Failed to auto-lock new channel {channel.id} for jail role: {e}")
+
 # --- WARNING SYSTEM COMMANDS ---
 
 @bot.command(name="warnings", help="View a member's warnings on this server.")
@@ -4241,6 +4394,45 @@ async def av_slash(interaction: discord.Interaction, user: Optional[discord.User
         await interaction.response.send_message(embed=embed, file=file)
     else:
         await interaction.response.send_message(embed=embed)
+
+# NEW: separate SERVER vs GLOBAL avatar lookups. ?av (above) shows whichever
+# one Discord would actually display -- the per-server Nitro avatar if the
+# user has set one here, else their global avatar. These two split that
+# apart so you can specifically see one or the other.
+@bot.command(name="avglobal", aliases=["gav"], help="Shows a user's GLOBAL Discord avatar, ignoring any per-server (Nitro) avatar they've set on this server.")
+async def avatar_global(ctx, member: Optional[discord.User]):
+    member = member or ctx.author
+    override = custom_avatars.get(str(member.id))
+    if override and os.path.exists(override["path"]):
+        embed = discord.Embed(title=f"Global Avatar for {member.name}", color=discord.Color.blue())
+        file = discord.File(override["path"], filename="avatar.png")
+        embed.set_image(url="attachment://avatar.png")
+        embed.set_footer(text=f"Requested by {ctx.author.display_name} • Custom avatar set by a moderator")
+        return await ctx.send(embed=embed, file=file)
+
+    try:
+        user_obj = await bot.fetch_user(member.id)  # fetch_user always returns the account-level User, never a per-guild avatar
+    except Exception:
+        user_obj = member
+
+    embed = discord.Embed(title=f"Global Avatar for {user_obj.name}", color=discord.Color.blue())
+    embed.set_image(url=user_obj.display_avatar.url)
+    embed.set_footer(text=f"Requested by {ctx.author.display_name}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="avserver", aliases=["sav"], help="Shows a user's SERVER-SPECIFIC (Nitro) avatar for THIS server, if they've set one -- tells you if they haven't.")
+@commands.guild_only()
+async def avatar_server(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    if member.avatar is None:  # Member.avatar is the guild-specific avatar asset -- None means they're just using their global one here
+        return await ctx.send(
+            f"❌ {member.display_name} doesn't have a separate avatar set for **{ctx.guild.name}** -- "
+            f"they're just showing their global one. Try `?avglobal` or `?av`."
+        )
+    embed = discord.Embed(title=f"Server Avatar for {member.display_name}", color=discord.Color.blue())
+    embed.set_image(url=member.avatar.url)
+    embed.set_footer(text=f"Requested by {ctx.author.display_name} • Specific to {ctx.guild.name}")
+    await ctx.send(embed=embed)
 
 @bot.command(name="admindms", help="Shows which commands work in DM with the bot.")
 async def admin_dms_info(ctx):
@@ -6681,6 +6873,8 @@ class HelpView(ui.View):
         embed.add_field(name="`?stopspamem @user`", value="Stops the emoji auto-react for a user.", inline=False)
         embed.add_field(name="`?addav @user` (attach an image)", value="Sets a custom avatar override -- their `?av` shows this image everywhere this bot is, until removed.", inline=False)
         embed.add_field(name="`?removeav @user`", value="Removes a user's custom avatar override.", inline=False)
+        embed.add_field(name="`?jail @user [reason]`", value="Jails a member -- they can only see/type in the configured jail channel until `?unjail`. Needs `?setjailchannel` set up first (see the Server Setup page).", inline=False)
+        embed.add_field(name="`?unjail @user`", value="Releases a jailed member.", inline=False)
         return embed
 
     def get_warnings_page(self, embed):
@@ -6700,6 +6894,8 @@ class HelpView(ui.View):
         embed.add_field(name="`?afk [reason]`", value="Set yourself as AFK.", inline=False)
         embed.add_field(name="`?afkclear @user`", value="Force-clear a member's AFK status (mods only).", inline=False)
         embed.add_field(name="`?av [user]`", value="Show a user's avatar (or their mod-set override, see `?addav` on the Moderation page).", inline=False)
+        embed.add_field(name="`?avglobal` (`?gav`) `[user]`", value="Shows a user's GLOBAL avatar specifically, ignoring any per-server (Nitro) avatar.", inline=False)
+        embed.add_field(name="`?avserver` (`?sav`) `[user]`", value="Shows a user's SERVER-SPECIFIC (Nitro) avatar for this server, if they've set one.", inline=False)
         embed.add_field(name="`?banner [user]`", value="Show a user's profile banner.", inline=False)
         embed.add_field(name="`?userinfo [user]`", value="Show join date, account age, and join/leave history.", inline=False)
         embed.add_field(name="`?hl <word>` / `?unhl <word>`", value="Add/remove a DM highlight keyword (mods only).", inline=False)
@@ -6866,6 +7062,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?triggertransfer #source #destination` / `?removetriggertransfer #source`", value="Triggers typed in #source post their response in #destination instead.", inline=False)
         embed.add_field(name="`?restricttalk #channel` / `?unrestricttalk #channel`", value="Whitelist which channels `?talk` can be used in. If none whitelisted, it works everywhere.", inline=False)
         embed.add_field(name="`?listtalkchannels`", value="Shows the current `?talk` channel whitelist.", inline=False)
+        embed.add_field(name="`?setjailchannel #channel`", value="Sets the jail channel and locks the Jailed role out of every other channel (text + voice). Set the channel's own visibility (hidden from regular members, visible to mods) yourself first.", inline=False)
         embed.add_field(name="`?disableroast` / `?enableroast`", value="Turns the automatic ~6-hourly random roast off/on for this server.", inline=False)
         return embed
 
