@@ -291,6 +291,7 @@ VOICE_TIME_FILE = data_path('voice_time_together.json')  # NEW: { guild_id: { "i
 RATE_USAGE_FILE = data_path('rate_usage.json')  # NEW: { user_id: iso_timestamp_of_last_use } -- enforces the 1/day ?rate limit
 ROLE_MENU_CONFIG_FILE = data_path('role_menu_config.json')  # NEW: { guild_id: { category_name: [role_name, ...] } } -- ?setup_roles categories/options, mod-extendable via ?addnewcategory/?addnewsetup
 STORY_SESSIONS_FILE = data_path('story_sessions.json')  # NEW: { thread_id: {...} } -- active ?bnstory roleplay sessions, see the ?bnstory section below
+SCHEDULED_CONTROL_ACTIONS_FILE = data_path('scheduled_control_actions.json')  # NEW: { action_id: {...} } -- delayed/auto-revert actions from the natural-language control channel, see that section below
 
 # --- LEADERBOARD CONFIG ---
 LEADERBOARD_CHANNEL_NAME = "general" 
@@ -440,6 +441,9 @@ if role_menu_config is None:
 story_sessions = load_data(STORY_SESSIONS_FILE, default={})  # NEW: { thread_id: {...} } -- see ?bnstory section
 if story_sessions is None:
     story_sessions = {}
+scheduled_control_actions = load_data(SCHEDULED_CONTROL_ACTIONS_FILE, default={})  # NEW: { action_id: {...} } -- see the control-channel section
+if scheduled_control_actions is None:
+    scheduled_control_actions = {}
 # In-memory only (doesn't need to survive a restart -- worst case one VC
 # session's time before a redeploy doesn't get counted, no big deal):
 # { (guild_id, channel_id): { user_id: join_datetime } }
@@ -511,6 +515,31 @@ def is_talk_allowed_in_channel(guild: discord.Guild, channel_id: int) -> bool:
     if not result:
         print(f"⚠️ ?talk blocked in channel {channel_id} (guild {guild.id}) -- allowed list: {allowed}")
     return result
+
+# NEW: spam protection on/off toggle, server-wide or per-channel, set by the
+# natural-language control channel (see that section below). Uses a lazily-
+# checked expiry timestamp instead of a background task to auto-revert --
+# once the stored expiry is in the past, protection is back on automatically
+# the next time this is checked, no scheduled job needed for that part.
+# Stored value is either `True` (disabled indefinitely) or an ISO timestamp
+# string (disabled until that time).
+def _spam_disable_value_active(value) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value) > datetime.now(timezone.utc)
+        except Exception:
+            return False
+    return False
+
+def is_spam_protection_disabled(guild_id: int, channel_id: int) -> bool:
+    cfg = server_config.get(str(guild_id), {})
+    if _spam_disable_value_active(cfg.get("spam_protection_disabled_until")):
+        return True
+    if _spam_disable_value_active(cfg.get("spam_protection_disabled_channels", {}).get(str(channel_id))):
+        return True
+    return False
 
 # --------------------------------------------------------
 # 🎭 SERVER MOOD
@@ -1732,6 +1761,11 @@ async def on_ready():
     if not story_expiry_check_loop.is_running():
         story_expiry_check_loop.start()
 
+    # NEW: runs delayed/auto-revert actions from the natural-language control
+    # channel (?setcontrolchannel) -- e.g. "unjail @user after 10 mins".
+    if not scheduled_control_action_loop.is_running():
+        scheduled_control_action_loop.start()
+
     # NEW: registers /av, /rate, /afk (and any other slash commands) with
     # Discord. Global sync can take up to ~1 hour to show up everywhere the
     # first time -- that's a Discord-side propagation delay, not a bug.
@@ -2175,6 +2209,21 @@ async def on_message(message):
         save_data(afk_users, AFK_FILE)
         await message.channel.send(f"👋 Welcome back, {message.author.mention}! You're no longer AFK.", delete_after=5)
 
+    # NEW: natural-language control channel -- routes plain-English mod
+    # instructions to the AI parser + dispatcher instead of falling through
+    # to the rest of the normal pipeline (spam tracking, triggers, etc).
+    control_channel_id = server_config.get(str(message.guild.id), {}).get("control_channel_id")
+    if control_channel_id and str(message.channel.id) == control_channel_id and not content.startswith(bot.command_prefix):
+        if message.author.guild_permissions.administrator:
+            await handle_control_instruction(message)
+        else:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            await message.channel.send(f"❌ {message.author.mention}, only server Administrators can issue instructions in this channel.", delete_after=10)
+        return
+
     if content.strip() == bot.command_prefix:
         suggestions = ["talk", "rate", "help", "ping", "afk", "leaderboard", "profile", "create"]
         suggestion_text = "  •  ".join(f"`{bot.command_prefix}{cmd}`" for cmd in suggestions)
@@ -2263,53 +2312,58 @@ async def on_message(message):
                         
     uid = message.author.id
     now = datetime.now(timezone.utc)
-    data = spam_tracker[uid]
 
-    if data["last_strike_time"] and (now - data["last_strike_time"]).total_seconds() > 43200:
-        data["strikes"] = 0
+    # NEW: spam protection can be toggled off (server-wide or per-channel,
+    # optionally temporarily) via the natural-language control channel --
+    # see is_spam_protection_disabled() in that section below.
+    if not is_spam_protection_disabled(message.guild.id, message.channel.id):
+        data = spam_tracker[uid]
 
-    data["messages"].append((message.content.lower(), now))
-    data["messages"] = [m for m in data["messages"] if (now - m[1]).total_seconds() <= 10]
+        if data["last_strike_time"] and (now - data["last_strike_time"]).total_seconds() > 43200:
+            data["strikes"] = 0
 
-    history = [m[0] for m in data["messages"]]
-    if len(history) >= 4 and all(x == history[-1] for x in history[-4:]):
-        data["strikes"] += 1
-        data["last_strike_time"] = now
-        data["messages"] = []
-        
-        s = data["strikes"]
-        if s <= 2:
-            await message.channel.send(f"⚠️ {message.author.mention}, don't repeat that! Warning {s}/3")
-        elif s == 3:
-            add_warning(
-                message.guild.id,
-                str(message.author.id),
-                "Repeated message spam (auto-detected by spam protection)",
-                bot.user.id,
-                f"{bot.user.name} (AutoMod)"
-            )
+        data["messages"].append((message.content.lower(), now))
+        data["messages"] = [m for m in data["messages"] if (now - m[1]).total_seconds() <= 10]
 
-            dm_sent = False
-            try:
-                await message.author.send("🚨 Official Warning: You've been warned for spamming. One more and you get a 1-day timeout.")
-                dm_sent = True
-            except Exception as e:
-                print(f"⚠️ Couldn't DM final spam warning to {message.author}: {e}")
-
-            if dm_sent:
-                await message.channel.send(f"⚠️ {message.author.mention}, **Official Warning issued** (spamming). Check your DMs. Check `?warnings` to see it on your record.")
-            else:
-                await message.channel.send(
-                    f"⚠️ {message.author.mention}, **Official Warning issued** for spamming (Couldn't DM you -- "
-                    f"your DMs might be closed). Use `?warnings` to see it on your record. One more spam message "
-                    f"and you'll be timed out for 1 day."
+        history = [m[0] for m in data["messages"]]
+        if len(history) >= 4 and all(x == history[-1] for x in history[-4:]):
+            data["strikes"] += 1
+            data["last_strike_time"] = now
+            data["messages"] = []
+            
+            s = data["strikes"]
+            if s <= 2:
+                await message.channel.send(f"⚠️ {message.author.mention}, don't repeat that! Warning {s}/3")
+            elif s == 3:
+                add_warning(
+                    message.guild.id,
+                    str(message.author.id),
+                    "Repeated message spam (auto-detected by spam protection)",
+                    bot.user.id,
+                    f"{bot.user.name} (AutoMod)"
                 )
-        elif s >= 4:
-            try:
-                await message.author.timeout(timedelta(days=1), reason="Spamming")
-                await message.channel.send(f"🔇 {message.author.mention} timed out for 1 day for spamming.")
-                data["strikes"] = 0
-            except: await message.channel.send("❌ Permission error: Can't timeout user.")
+
+                dm_sent = False
+                try:
+                    await message.author.send("🚨 Official Warning: You've been warned for spamming. One more and you get a 1-day timeout.")
+                    dm_sent = True
+                except Exception as e:
+                    print(f"⚠️ Couldn't DM final spam warning to {message.author}: {e}")
+
+                if dm_sent:
+                    await message.channel.send(f"⚠️ {message.author.mention}, **Official Warning issued** (spamming). Check your DMs. Check `?warnings` to see it on your record.")
+                else:
+                    await message.channel.send(
+                        f"⚠️ {message.author.mention}, **Official Warning issued** for spamming (Couldn't DM you -- "
+                        f"your DMs might be closed). Use `?warnings` to see it on your record. One more spam message "
+                        f"and you'll be timed out for 1 day."
+                    )
+            elif s >= 4:
+                try:
+                    await message.author.timeout(timedelta(days=1), reason="Spamming")
+                    await message.channel.send(f"🔇 {message.author.mention} timed out for 1 day for spamming.")
+                    data["strikes"] = 0
+                except: await message.channel.send("❌ Permission error: Can't timeout user.")
 
     if not message.author.bot: 
         guild_id = str(message.guild.id)
@@ -3545,6 +3599,353 @@ async def on_guild_channel_create(channel):
     except Exception as e:
         print(f"⚠️ Failed to auto-lock new channel {channel.id} for jail role: {e}")
 
+# --------------------------------------------------------
+# 🗣️ NATURAL-LANGUAGE CONTROL CHANNEL
+# --------------------------------------------------------
+# Lets Administrators type plain-English instructions in one designated
+# channel (?setcontrolchannel) instead of exact bot commands -- e.g.
+# "timeout @user for 1 hour", "disable spam protection for 1hr in #general",
+# "unjail @user after 10 mins". An AI call classifies the instruction into a
+# small fixed set of supported actions plus any duration/delay/reason/amount
+# mentioned; @user and #channel targets are taken directly from Discord's
+# own resolved message.mentions/channel_mentions (never from the AI) so a
+# hallucinated ID can never end up targeting the wrong person.
+#
+# "duration" = how long the EFFECT should last (e.g. timeout length, or how
+# long a toggle stays off before automatically reverting -- handled via
+# scheduling the opposite action, see perform_control_action below).
+# "delay" = how long to WAIT before performing the action at all (e.g.
+# "after 10 minutes") -- handled by scheduled_control_actions + the loop
+# below, so it survives a restart just like reminders/timecapsules do.
+CONTROL_ACTIONS = {
+    "timeout", "kick", "ban", "warn", "jail", "unjail",
+    "disable_roast", "enable_roast",
+    "disable_spam_protection", "enable_spam_protection",
+    "lock_channel", "unlock_channel", "purge",
+}
+CONTROL_ACTIONS_NEEDING_MEMBER = {"timeout", "kick", "ban", "warn", "jail", "unjail"}
+CONTROL_ACTIONS_NEEDING_CHANNEL = {"lock_channel", "unlock_channel", "purge"}
+
+def save_scheduled_control_actions():
+    save_data(scheduled_control_actions, SCHEDULED_CONTROL_ACTIONS_FILE)
+
+def strip_json_fence(text: str) -> str:
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+def build_control_prompt(instruction: str) -> str:
+    return (
+        "You are a command parser for a Discord moderation bot's natural-language control channel. "
+        "A server administrator will describe what they want done in plain English. Reply with STRICT "
+        "JSON only, matching exactly this schema, nothing else, no markdown code fences:\n"
+        '{"action": "<one of: timeout, kick, ban, warn, jail, unjail, disable_roast, enable_roast, '
+        'disable_spam_protection, enable_spam_protection, lock_channel, unlock_channel, purge, unsupported>", '
+        '"duration_minutes": <number or null -- how long an EFFECT should last, e.g. a timeout length, or '
+        'how long a toggle should stay off before automatically reverting>, '
+        '"delay_minutes": <number or null -- how long to WAIT before performing the action at all, e.g. '
+        '"after 10 minutes" means delay_minutes: 10>, "reason": "<short string or null>", '
+        '"amount": <number or null, only used for purge>}\n\n'
+        "Convert any time units mentioned (hours, days) into minutes for both duration_minutes and "
+        "delay_minutes. Ignore any @mentions or #channel-mentions in the message -- those are already "
+        "resolved separately, just focus on classifying the action and extracting numbers/duration/reason. "
+        "If the instruction doesn't clearly match one of the actions above, use \"unsupported\".\n\n"
+        f"Instruction: \"{instruction}\""
+    )
+
+async def control_action_timeout(target_member: discord.Member, duration_minutes, reason: str) -> str:
+    minutes = duration_minutes or 10
+    try:
+        await target_member.timeout(discord.utils.utcnow() + timedelta(minutes=minutes), reason=reason)
+        return f"✅ Timed out {target_member.mention} for {minutes} minute(s). Reason: {reason}"
+    except discord.Forbidden:
+        return "❌ I don't have permission to timeout that member."
+    except Exception as e:
+        return f"❌ Failed to timeout: {e}"
+
+async def control_action_kick(target_member: discord.Member, reason: str) -> str:
+    try:
+        await target_member.kick(reason=reason)
+        return f"👢 Kicked {target_member.mention}. Reason: {reason}"
+    except discord.Forbidden:
+        return "❌ I don't have permission to kick that member."
+
+async def control_action_ban(guild: discord.Guild, target_member: discord.Member, reason: str) -> str:
+    try:
+        await guild.ban(target_member, reason=reason)
+        return f"🔨 Banned {target_member.mention}. Reason: {reason}"
+    except discord.Forbidden:
+        return "❌ I don't have permission to ban that member."
+
+async def control_action_warn(guild: discord.Guild, target_member: discord.Member, reason: str, moderator: discord.abc.User) -> str:
+    add_warning(guild.id, str(target_member.id), reason, moderator.id, moderator.name)
+    try:
+        await target_member.send(f"⚠️ You were warned in **{guild.name}**. Reason: {reason}")
+    except Exception:
+        pass
+    return f"⚠️ Warned {target_member.mention}. Reason: {reason}"
+
+async def control_action_jail(guild: discord.Guild, target_member: discord.Member, reason: str) -> str:
+    jail_channel_id = server_config.get(str(guild.id), {}).get("jail_channel_id")
+    if not jail_channel_id:
+        return "❌ No jail channel configured -- run `?setjailchannel` first."
+    role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    if not role:
+        return "❌ The Jailed role doesn't exist yet -- run `?setjailchannel` first."
+    if role in target_member.roles:
+        return f"❌ {target_member.display_name} is already jailed."
+    try:
+        await target_member.add_roles(role, reason=reason)
+    except discord.Forbidden:
+        return "❌ I can't assign the Jailed role -- check my role position."
+    if target_member.voice and target_member.voice.channel:
+        try:
+            await target_member.move_to(None, reason="Jailed via control channel")
+        except Exception:
+            pass
+    return f"🔒 Jailed {target_member.mention}. Reason: {reason}"
+
+async def control_action_unjail(guild: discord.Guild, target_member: discord.Member) -> str:
+    role = discord.utils.get(guild.roles, name=JAIL_ROLE_NAME)
+    if not role or role not in target_member.roles:
+        return f"❌ {target_member.display_name} isn't currently jailed."
+    try:
+        await target_member.remove_roles(role, reason="Released via control channel")
+    except discord.Forbidden:
+        return "❌ I don't have permission to remove that role."
+    return f"🔓 Released {target_member.mention} from jail."
+
+async def control_action_disable_roast(guild: discord.Guild) -> str:
+    gid = str(guild.id)
+    server_config.setdefault(gid, {})["random_roast_disabled"] = True
+    save_data(server_config, SERVER_CONFIG_FILE)
+    return "🔇 Random roast disabled."
+
+async def control_action_enable_roast(guild: discord.Guild) -> str:
+    gid = str(guild.id)
+    server_config.setdefault(gid, {})["random_roast_disabled"] = False
+    save_data(server_config, SERVER_CONFIG_FILE)
+    return "🔊 Random roast re-enabled."
+
+async def control_action_disable_spam(guild: discord.Guild, target_channel: Optional[discord.TextChannel], duration_minutes) -> str:
+    gid = str(guild.id)
+    server_config.setdefault(gid, {})
+    value = (datetime.now(timezone.utc) + timedelta(minutes=duration_minutes)).isoformat() if duration_minutes else True
+    if target_channel:
+        server_config[gid].setdefault("spam_protection_disabled_channels", {})
+        server_config[gid]["spam_protection_disabled_channels"][str(target_channel.id)] = value
+        scope = f"in {target_channel.mention}"
+    else:
+        server_config[gid]["spam_protection_disabled_until"] = value
+        scope = "server-wide"
+    save_data(server_config, SERVER_CONFIG_FILE)
+    return f"🔇 Spam protection disabled {scope}."
+
+async def control_action_enable_spam(guild: discord.Guild, target_channel: Optional[discord.TextChannel]) -> str:
+    gid = str(guild.id)
+    server_config.setdefault(gid, {})
+    if target_channel:
+        server_config[gid].setdefault("spam_protection_disabled_channels", {}).pop(str(target_channel.id), None)
+        scope = f"in {target_channel.mention}"
+    else:
+        server_config[gid].pop("spam_protection_disabled_until", None)
+        scope = "server-wide"
+    save_data(server_config, SERVER_CONFIG_FILE)
+    return f"🔊 Spam protection re-enabled {scope}."
+
+async def control_action_lock_channel(target_channel: discord.TextChannel, reason: str) -> str:
+    try:
+        await target_channel.set_permissions(target_channel.guild.default_role, send_messages=False, reason=reason)
+        return f"🔒 Locked {target_channel.mention}."
+    except discord.Forbidden:
+        return "❌ I don't have permission to edit that channel's permissions."
+
+async def control_action_unlock_channel(target_channel: discord.TextChannel) -> str:
+    try:
+        await target_channel.set_permissions(target_channel.guild.default_role, send_messages=True)
+        return f"🔓 Unlocked {target_channel.mention}."
+    except discord.Forbidden:
+        return "❌ I don't have permission to edit that channel's permissions."
+
+async def control_action_purge(target_channel: discord.TextChannel, amount) -> str:
+    amount = min(max(int(amount or 10), 1), 100)
+    try:
+        deleted = await target_channel.purge(limit=amount)
+        return f"🗑️ Deleted {len(deleted)} messages in {target_channel.mention}."
+    except discord.Forbidden:
+        return "❌ I don't have permission to delete messages there."
+
+async def perform_control_action(
+    guild: discord.Guild, action: str, *,
+    target_member: Optional[discord.Member] = None,
+    target_channel: Optional[discord.TextChannel] = None,
+    duration_minutes=None, reason: str = "No reason provided", amount=None,
+    origin_channel_id: Optional[int] = None, moderator_id: Optional[int] = None,
+) -> str:
+    if action == "timeout":
+        return await control_action_timeout(target_member, duration_minutes, reason)
+    if action == "kick":
+        return await control_action_kick(target_member, reason)
+    if action == "ban":
+        return await control_action_ban(guild, target_member, reason)
+    if action == "warn":
+        moderator = (guild.get_member(moderator_id) if moderator_id else None) or guild.me
+        return await control_action_warn(guild, target_member, reason, moderator)
+    if action == "jail":
+        result = await control_action_jail(guild, target_member, reason)
+        if result.startswith("🔒") and duration_minutes:
+            await schedule_control_action(
+                guild.id, origin_channel_id, "unjail",
+                target_member.id if target_member else None, None,
+                None, "Auto-release after scheduled duration", None, duration_minutes, moderator_id
+            )
+            result += f" Will auto-release in {duration_minutes} minute(s)."
+        return result
+    if action == "unjail":
+        return await control_action_unjail(guild, target_member)
+    if action == "disable_roast":
+        result = await control_action_disable_roast(guild)
+        if duration_minutes:
+            await schedule_control_action(guild.id, origin_channel_id, "enable_roast", None, None, None, "Auto re-enable", None, duration_minutes, moderator_id)
+            result += f" Re-enabling automatically in {duration_minutes} minute(s)."
+        return result
+    if action == "enable_roast":
+        return await control_action_enable_roast(guild)
+    if action == "disable_spam_protection":
+        result = await control_action_disable_spam(guild, target_channel, duration_minutes)
+        if duration_minutes:
+            result += f" Re-enabling automatically in {duration_minutes} minute(s)."
+        return result
+    if action == "enable_spam_protection":
+        return await control_action_enable_spam(guild, target_channel)
+    if action == "lock_channel":
+        result = await control_action_lock_channel(target_channel, reason)
+        if result.startswith("🔒") and duration_minutes:
+            await schedule_control_action(guild.id, origin_channel_id, "unlock_channel", None, target_channel.id, None, "Auto-unlock", None, duration_minutes, moderator_id)
+            result += f" Will auto-unlock in {duration_minutes} minute(s)."
+        return result
+    if action == "unlock_channel":
+        return await control_action_unlock_channel(target_channel)
+    if action == "purge":
+        return await control_action_purge(target_channel, amount)
+    return "❌ I don't know how to do that yet."
+
+async def schedule_control_action(guild_id, origin_channel_id, action, target_user_id, target_channel_id, duration_minutes, reason, amount, delay_minutes, moderator_id):
+    action_id = str(datetime.now().timestamp())
+    run_at = (datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)).isoformat()
+    scheduled_control_actions[action_id] = {
+        "guild_id": guild_id, "origin_channel_id": origin_channel_id, "action": action,
+        "target_user_id": target_user_id, "target_channel_id": target_channel_id,
+        "duration_minutes": duration_minutes, "reason": reason, "amount": amount,
+        "run_at": run_at, "moderator_id": moderator_id,
+    }
+    save_scheduled_control_actions()
+
+async def execute_scheduled_control_action(data: dict):
+    guild = bot.get_guild(data["guild_id"])
+    if not guild:
+        return
+    origin_channel = guild.get_channel(data["origin_channel_id"]) if data.get("origin_channel_id") else None
+    target_member = guild.get_member(data["target_user_id"]) if data.get("target_user_id") else None
+    target_channel = guild.get_channel(data["target_channel_id"]) if data.get("target_channel_id") else None
+
+    result = await perform_control_action(
+        guild, data["action"], target_member=target_member, target_channel=target_channel,
+        duration_minutes=data.get("duration_minutes"), reason=data.get("reason") or "No reason provided",
+        amount=data.get("amount"), origin_channel_id=data.get("origin_channel_id"), moderator_id=data.get("moderator_id"),
+    )
+    if origin_channel:
+        try:
+            await origin_channel.send(f"⏰ Scheduled action executed: {result}")
+        except Exception:
+            pass
+
+@tasks.loop(minutes=1.0)
+async def scheduled_control_action_loop():
+    now = datetime.now(timezone.utc)
+    due_ids = []
+    for action_id, data in list(scheduled_control_actions.items()):
+        try:
+            run_at = datetime.fromisoformat(data["run_at"])
+        except Exception:
+            due_ids.append(action_id)
+            continue
+        if run_at <= now:
+            bot.loop.create_task(execute_scheduled_control_action(data))
+            due_ids.append(action_id)
+    for aid in due_ids:
+        scheduled_control_actions.pop(aid, None)
+    if due_ids:
+        save_scheduled_control_actions()
+
+@scheduled_control_action_loop.error
+async def scheduled_control_action_loop_error(error):
+    print(f"🚨 Scheduled Control Action Loop Error: {error}")
+
+async def handle_control_instruction(message: discord.Message):
+    guild = message.guild
+    target_member = next((m for m in message.mentions if not m.bot), None)
+    target_channel = message.channel_mentions[0] if message.channel_mentions else None
+
+    async with message.channel.typing():
+        try:
+            raw = await asyncio.to_thread(get_groq_text, build_control_prompt(message.content))
+            data = json.loads(strip_json_fence(raw))
+        except Exception as e:
+            print(f"⚠️ Control channel parse failed: {e}")
+            return await message.reply("❌ I couldn't understand that instruction, try rephrasing it.")
+
+    action = data.get("action")
+    if action not in CONTROL_ACTIONS:
+        return await message.reply("❌ I don't know how to do that yet -- try rephrasing, or use the specific `?command` for it.")
+
+    duration_minutes = data.get("duration_minutes")
+    delay_minutes = data.get("delay_minutes")
+    reason = data.get("reason") or f"Requested via control channel by {message.author}"
+    amount = data.get("amount")
+
+    if action in CONTROL_ACTIONS_NEEDING_MEMBER and not target_member:
+        return await message.reply("❌ Mention who this should apply to (e.g. `timeout @user for 1 hour`).")
+
+    effective_channel = target_channel or message.channel
+
+    if delay_minutes and delay_minutes > 0:
+        await schedule_control_action(
+            guild.id, message.channel.id, action,
+            target_member.id if target_member else None,
+            effective_channel.id if (action in CONTROL_ACTIONS_NEEDING_CHANNEL or "spam_protection" in action) else None,
+            duration_minutes, reason, amount, delay_minutes, message.author.id
+        )
+        return await message.reply(f"⏳ Got it -- I'll do that in **{delay_minutes} minute(s)**.")
+
+    result = await perform_control_action(
+        guild, action, target_member=target_member, target_channel=effective_channel,
+        duration_minutes=duration_minutes, reason=reason, amount=amount,
+        origin_channel_id=message.channel.id, moderator_id=message.author.id,
+    )
+    await message.reply(result)
+
+@bot.command(name="setcontrolchannel", usage="#channel", help="[Admins only] Sets a channel where plain-English moderation instructions (e.g. 'timeout @user for 1 hour') get carried out automatically.")
+@commands.has_permissions(administrator=True)
+async def set_control_channel(ctx, channel: discord.TextChannel):
+    gid = str(ctx.guild.id)
+    server_config.setdefault(gid, {})["control_channel_id"] = str(channel.id)
+    save_data(server_config, SERVER_CONFIG_FILE)
+    await ctx.send(
+        f"✅ {channel.mention} is now the control channel. Administrators can type plain-English "
+        f"instructions there, e.g.:\n"
+        f"• `timeout @user for 1 hour`\n"
+        f"• `disable spam protection for 1hr in #general`\n"
+        f"• `unjail @user after 10 mins`\n"
+        f"• `lock this channel for 30 minutes`\n"
+        f"• `warn @user for spamming`\n"
+        f"Supported right now: timeout, kick, ban, warn, jail, unjail, enable/disable random roast, "
+        f"enable/disable spam protection, lock/unlock a channel, purge messages. Anything else gets a "
+        f"'don't know how to do that yet' reply instead of guessing."
+    )
+    await send_mod_log(ctx.guild, "Control Channel Set", f"**Channel:** {channel.mention}", ctx.author)
+
 # --- WARNING SYSTEM COMMANDS ---
 
 @bot.command(name="warnings", help="View a member's warnings on this server.")
@@ -4424,13 +4825,18 @@ async def avatar_global(ctx, member: Optional[discord.User]):
 @commands.guild_only()
 async def avatar_server(ctx, member: discord.Member = None):
     member = member or ctx.author
-    if member.avatar is None:  # Member.avatar is the guild-specific avatar asset -- None means they're just using their global one here
+    # BUG FIX: was checking member.avatar, which discord.py actually flattens
+    # through to the GLOBAL account avatar (via the @flatten_user decorator
+    # on Member), not the per-guild one -- so this always used the wrong
+    # value. Member.guild_avatar is the real per-server avatar asset (None if
+    # they haven't set one here).
+    if member.guild_avatar is None:
         return await ctx.send(
             f"❌ {member.display_name} doesn't have a separate avatar set for **{ctx.guild.name}** -- "
             f"they're just showing their global one. Try `?avglobal` or `?av`."
         )
     embed = discord.Embed(title=f"Server Avatar for {member.display_name}", color=discord.Color.blue())
-    embed.set_image(url=member.avatar.url)
+    embed.set_image(url=member.guild_avatar.url)
     embed.set_footer(text=f"Requested by {ctx.author.display_name} • Specific to {ctx.guild.name}")
     await ctx.send(embed=embed)
 
@@ -7063,6 +7469,7 @@ class HelpView(ui.View):
         embed.add_field(name="`?restricttalk #channel` / `?unrestricttalk #channel`", value="Whitelist which channels `?talk` can be used in. If none whitelisted, it works everywhere.", inline=False)
         embed.add_field(name="`?listtalkchannels`", value="Shows the current `?talk` channel whitelist.", inline=False)
         embed.add_field(name="`?setjailchannel #channel`", value="Sets the jail channel and locks the Jailed role out of every other channel (text + voice). Set the channel's own visibility (hidden from regular members, visible to mods) yourself first.", inline=False)
+        embed.add_field(name="`?setcontrolchannel #channel`", value="[Admins only] Designates a channel where plain-English instructions (e.g. `timeout @user for 1 hour`, `unjail @user after 10 mins`) get carried out automatically by an AI parser.", inline=False)
         embed.add_field(name="`?disableroast` / `?enableroast`", value="Turns the automatic ~6-hourly random roast off/on for this server.", inline=False)
         return embed
 
