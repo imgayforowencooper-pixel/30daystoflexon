@@ -1853,6 +1853,19 @@ async def on_member_join(member):
     member_history[gid][uid] = record
     save_data(member_history, MEMBER_HISTORY_FILE)
 
+    # NEW: if this member was kicked and that kick was later undone via
+    # ?undo, restore the roles they had before the kick now that they're
+    # back (pending_kick_restores is in-memory only -- see undo_kick).
+    restore_key = (member.guild.id, member.id)
+    if restore_key in pending_kick_restores:
+        role_ids = pending_kick_restores.pop(restore_key)
+        roles_to_add = [r for r in (member.guild.get_role(rid) for rid in role_ids) if r]
+        if roles_to_add:
+            try:
+                await member.add_roles(*roles_to_add, reason="Restoring roles after an undone kick")
+            except Exception as e:
+                print(f"⚠️ Failed to restore roles after undone kick for {member}: {e}")
+
     # UPDATED: was a single hardcoded channel ID, so welcome messages only ever
     # posted on your main server no matter which server someone joined. Now each
     # server configures its own with `?setchannel welcome #channel`. If a server
@@ -2998,6 +3011,22 @@ async def leaderboard(ctx):
     embed.set_footer(text=f"Reset in: {int(hours)} hours and {int(minutes)} minutes.")
     await ctx.send(embed=embed)
 
+@bot.command(name="resetlb", aliases=["resetleaderboard"], usage="@user", help="[Mods only] Resets a specific user's weekly leaderboard message count to zero.")
+@commands.has_permissions(manage_messages=True)
+async def reset_leaderboard_for_user(ctx, member: discord.Member):
+    gid = str(ctx.guild.id)
+    uid = str(member.id)
+    old_count = message_counts.get(gid, {}).get(uid, 0)
+    if old_count == 0:
+        return await ctx.send(f"❌ {member.display_name} already has no messages counted this week.")
+
+    message_counts.setdefault(gid, {})[uid] = 0
+    save_data(message_counts, MESSAGES_FILE)
+    record_undo(ctx.guild.id, "resetlb", ctx.author.id, {"user_id": member.id, "old_count": old_count})
+
+    await ctx.send(f"✅ Reset {member.mention}'s weekly leaderboard count from **{old_count}** to **0**. Use `?undo` to reverse this.")
+    await send_mod_log(ctx.guild, "Leaderboard Reset (User)", f"**User:** {member.mention}\n**Old Count:** {old_count}", ctx.author)
+
 
 # --------------------------------------------------------
 # 🛡️ MODERATION COMMANDS
@@ -3025,6 +3054,7 @@ def add_warning(guild_id: int, user_id_str: str, reason: str, moderator_id: int,
 @commands.has_permissions(kick_members=True)
 async def warn(ctx, member: discord.Member, *, reason="No reason provided"):
     add_warning(ctx.guild.id, str(member.id), reason, ctx.author.id, ctx.author.name)
+    record_undo(ctx.guild.id, "warn", ctx.author.id, {"user_id": member.id})
 
     # BUG FIX: this used to only post in the channel and never actually DM the
     # warned user -- the message just said "has been warned" without any DM
@@ -3345,6 +3375,7 @@ async def timeout(ctx, member: discord.Member, duration_minutes: int, *, reason:
         return
 
     await member.timeout(discord.utils.utcnow() + duration, reason=reason)
+    record_undo(ctx.guild.id, "timeout", ctx.author.id, {"user_id": member.id})
     await ctx.send(f"✅ {member.mention} has been timed out for **{duration_minutes} minutes**.")
     await send_mod_log(ctx.guild, "Member Timed Out", 
                        f"**User:** {member.mention}\n**Duration:** {duration_minutes} minutes\n**Reason:** {reason}", 
@@ -3361,6 +3392,7 @@ async def ban(ctx, user: discord.User, *, reason: str = "No reason provided"):
         
     try:
         await ctx.guild.ban(user, reason=reason)
+        record_undo(ctx.guild.id, "ban", ctx.author.id, {"user_id": user.id})
         await ctx.send(f"🔨 {user.mention} has been banned.")
         await send_mod_log(ctx.guild, "Member Banned", 
                            f"**User:** {user.mention} ({user.id})\n**Reason:** {reason}", 
@@ -3408,8 +3440,10 @@ async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
     if ctx.author.top_role <= member.top_role and ctx.guild.owner_id != ctx.author.id:
         await ctx.send("You can't kick someone with a higher or equal role!")
         return
+    role_ids = [r.id for r in member.roles if r.name != "@everyone"]  # snapshotted for ?undo -- see undo_kick
     try:
         await member.kick(reason=reason)
+        record_undo(ctx.guild.id, "kick", ctx.author.id, {"user_id": member.id, "role_ids": role_ids})
         await ctx.send(f"👢 {member.mention} has been kicked. Reason: {reason}")
         await send_mod_log(ctx.guild, "Member Kicked", 
                            f"**User:** {member.mention}\n**Reason:** {reason}", 
@@ -3425,6 +3459,13 @@ async def purge(ctx, amount: int):
     
     try:
         deleted = await ctx.channel.purge(limit=amount + 1)
+        record_undo(ctx.guild.id, "purge", ctx.author.id, {
+            "channel_id": ctx.channel.id,
+            "messages": [
+                {"author_name": m.author.display_name, "content": m.content, "is_bot": m.author.bot}
+                for m in reversed(deleted) if m.id != ctx.message.id
+            ],
+        })
         await ctx.send(f"🗑️ Deleted **{len(deleted) - 1}** messages.", delete_after=5)
         await send_mod_log(ctx.guild, "Messages Purged", f"Channel: {ctx.channel.mention}\nAmount: {len(deleted) - 1}\nModerator: {ctx.author.mention}", ctx.author)
     except discord.Forbidden:
@@ -3436,6 +3477,7 @@ async def purge(ctx, amount: int):
 @commands.has_permissions(manage_channels=True)
 async def lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
+    record_undo(ctx.guild.id, "lock_channel", ctx.author.id, {"channel_id": ctx.channel.id})
     await ctx.send("🔒 Channel locked.")
     await send_mod_log(ctx.guild, "Channel Locked", f"Channel: {ctx.channel.mention}", ctx.author)
 
@@ -3443,6 +3485,7 @@ async def lock(ctx):
 @commands.has_permissions(manage_channels=True)
 async def unlock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=True)
+    record_undo(ctx.guild.id, "unlock_channel", ctx.author.id, {"channel_id": ctx.channel.id})
     await ctx.send("🔓 Channel unlocked.")
     await send_mod_log(ctx.guild, "Channel Unlocked", f"Channel: {ctx.channel.mention}", ctx.author)
 
@@ -3540,6 +3583,8 @@ async def jail_member(ctx, member: discord.Member, *, reason: str = "No reason p
         await member.add_roles(role, reason=f"Jailed by {ctx.author}: {reason}")
     except discord.Forbidden:
         return await ctx.send("❌ I can't assign that role -- my role needs to be positioned above the Jailed role and above this member's highest role.")
+
+    record_undo(ctx.guild.id, "jail", ctx.author.id, {"user_id": member.id})
 
     if member.voice and member.voice.channel:
         try:
@@ -3768,10 +3813,18 @@ async def control_action_unlock_channel(target_channel: discord.TextChannel) -> 
     except discord.Forbidden:
         return "❌ I don't have permission to edit that channel's permissions."
 
-async def control_action_purge(target_channel: discord.TextChannel, amount) -> str:
+async def control_action_purge(target_channel: discord.TextChannel, amount, guild_id: Optional[int] = None, moderator_id: Optional[int] = None) -> str:
     amount = min(max(int(amount or 10), 1), 100)
     try:
         deleted = await target_channel.purge(limit=amount)
+        if guild_id and moderator_id:
+            record_undo(guild_id, "purge", moderator_id, {
+                "channel_id": target_channel.id,
+                "messages": [
+                    {"author_name": m.author.display_name, "content": m.content, "is_bot": m.author.bot}
+                    for m in reversed(deleted)
+                ],
+            })
         return f"🗑️ Deleted {len(deleted)} messages in {target_channel.mention}."
     except discord.Forbidden:
         return "❌ I don't have permission to delete messages there."
@@ -3784,23 +3837,39 @@ async def perform_control_action(
     origin_channel_id: Optional[int] = None, moderator_id: Optional[int] = None,
 ) -> str:
     if action == "timeout":
-        return await control_action_timeout(target_member, duration_minutes, reason)
+        result = await control_action_timeout(target_member, duration_minutes, reason)
+        if result.startswith("✅") and moderator_id:
+            record_undo(guild.id, "timeout", moderator_id, {"user_id": target_member.id})
+        return result
     if action == "kick":
-        return await control_action_kick(target_member, reason)
+        role_ids = [r.id for r in target_member.roles if r.name != "@everyone"] if target_member else []
+        result = await control_action_kick(target_member, reason)
+        if result.startswith("👢") and moderator_id:
+            record_undo(guild.id, "kick", moderator_id, {"user_id": target_member.id, "role_ids": role_ids})
+        return result
     if action == "ban":
-        return await control_action_ban(guild, target_member, reason)
+        result = await control_action_ban(guild, target_member, reason)
+        if result.startswith("🔨") and moderator_id:
+            record_undo(guild.id, "ban", moderator_id, {"user_id": target_member.id})
+        return result
     if action == "warn":
         moderator = (guild.get_member(moderator_id) if moderator_id else None) or guild.me
-        return await control_action_warn(guild, target_member, reason, moderator)
+        result = await control_action_warn(guild, target_member, reason, moderator)
+        if result.startswith("⚠️") and moderator_id:
+            record_undo(guild.id, "warn", moderator_id, {"user_id": target_member.id})
+        return result
     if action == "jail":
         result = await control_action_jail(guild, target_member, reason)
-        if result.startswith("🔒") and duration_minutes:
-            await schedule_control_action(
-                guild.id, origin_channel_id, "unjail",
-                target_member.id if target_member else None, None,
-                None, "Auto-release after scheduled duration", None, duration_minutes, moderator_id
-            )
-            result += f" Will auto-release in {duration_minutes} minute(s)."
+        if result.startswith("🔒"):
+            if moderator_id:
+                record_undo(guild.id, "jail", moderator_id, {"user_id": target_member.id})
+            if duration_minutes:
+                await schedule_control_action(
+                    guild.id, origin_channel_id, "unjail",
+                    target_member.id if target_member else None, None,
+                    None, "Auto-release after scheduled duration", None, duration_minutes, moderator_id
+                )
+                result += f" Will auto-release in {duration_minutes} minute(s)."
         return result
     if action == "unjail":
         return await control_action_unjail(guild, target_member)
@@ -3821,14 +3890,20 @@ async def perform_control_action(
         return await control_action_enable_spam(guild, target_channel)
     if action == "lock_channel":
         result = await control_action_lock_channel(target_channel, reason)
-        if result.startswith("🔒") and duration_minutes:
-            await schedule_control_action(guild.id, origin_channel_id, "unlock_channel", None, target_channel.id, None, "Auto-unlock", None, duration_minutes, moderator_id)
-            result += f" Will auto-unlock in {duration_minutes} minute(s)."
+        if result.startswith("🔒"):
+            if moderator_id:
+                record_undo(guild.id, "lock_channel", moderator_id, {"channel_id": target_channel.id})
+            if duration_minutes:
+                await schedule_control_action(guild.id, origin_channel_id, "unlock_channel", None, target_channel.id, None, "Auto-unlock", None, duration_minutes, moderator_id)
+                result += f" Will auto-unlock in {duration_minutes} minute(s)."
         return result
     if action == "unlock_channel":
-        return await control_action_unlock_channel(target_channel)
+        result = await control_action_unlock_channel(target_channel)
+        if result.startswith("🔓") and moderator_id:
+            record_undo(guild.id, "unlock_channel", moderator_id, {"channel_id": target_channel.id})
+        return result
     if action == "purge":
-        return await control_action_purge(target_channel, amount)
+        return await control_action_purge(target_channel, amount, guild_id=guild.id, moderator_id=moderator_id)
     return "❌ I don't know how to do that yet."
 
 async def schedule_control_action(guild_id, origin_channel_id, action, target_user_id, target_channel_id, duration_minutes, reason, amount, delay_minutes, moderator_id):
@@ -3945,6 +4020,162 @@ async def set_control_channel(ctx, channel: discord.TextChannel):
         f"'don't know how to do that yet' reply instead of guessing."
     )
     await send_mod_log(ctx.guild, "Control Channel Set", f"**Channel:** {channel.mention}", ctx.author)
+
+# --------------------------------------------------------
+# ↩️ UNDO SYSTEM (?undo)
+# --------------------------------------------------------
+# Tracks the single most recent undoable action PER SERVER (not per-user) --
+# whoever has the right permission can undo whatever just happened, same as
+# most mod bots' undo/rollback commands. Covers actions from both the
+# classic ?commands above AND the natural-language control channel, since
+# perform_control_action() calls record_undo() too. In-memory only (not
+# persisted) -- a restart clears the undo slot, which is an acceptable
+# tradeoff since undoing something from before a redeploy is rarely useful.
+last_undoable_action = {}  # { guild_id: {"type": str, "performed_by": int, "timestamp": iso, "data": {...}} }
+# { (guild_id, user_id): [role_id, ...] } -- roles to restore if a kicked
+# member rejoins after their kick was undone (see undo_kick + on_member_join).
+pending_kick_restores = {}
+
+def record_undo(guild_id: int, action_type: str, performed_by: int, data: dict):
+    last_undoable_action[guild_id] = {
+        "type": action_type,
+        "performed_by": performed_by,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": data,
+    }
+
+async def undo_purge(guild: discord.Guild, data: dict) -> str:
+    channel = guild.get_channel(data["channel_id"])
+    if not channel:
+        return "❌ Can't undo -- that channel no longer exists."
+    messages = data.get("messages", [])
+    if not messages:
+        return "❌ Nothing to restore -- no message content was captured."
+    lines = [f"**{m['author_name']}{' 🤖' if m['is_bot'] else ''}:** {m['content'] or '*(no text content)*'}" for m in messages]
+    await safe_send(
+        channel,
+        f"↩️ **Restoring {len(messages)} purged message(s)** -- Discord has no true 'undelete', "
+        f"so these are recreated copies, not the original messages:\n\n" + "\n".join(lines)
+    )
+    return f"↩️ Reposted {len(messages)} purged message(s) in {channel.mention}."
+
+async def undo_warn(guild: discord.Guild, data: dict) -> str:
+    gid, uid = str(guild.id), str(data["user_id"])
+    warns = warnings_data.get(gid, {}).get(uid)
+    if not warns:
+        return "❌ Nothing to undo -- no warnings found for that user."
+    removed = warns.pop()
+    save_data(warnings_data, WARNINGS_FILE)
+    member = guild.get_member(int(uid))
+    name = member.display_name if member else f"user {uid}"
+    return f"↩️ Removed the most recent warning from {name} (\"{removed.get('reason', '')}\")."
+
+async def undo_timeout(guild: discord.Guild, data: dict) -> str:
+    member = guild.get_member(data["user_id"])
+    if not member:
+        return "❌ That member is no longer in the server."
+    try:
+        await member.timeout(None, reason="Undo -- timeout removed")
+        return f"↩️ Removed timeout from {member.mention}."
+    except discord.Forbidden:
+        return "❌ I don't have permission to remove that timeout."
+
+async def undo_ban(guild: discord.Guild, data: dict) -> str:
+    try:
+        await guild.unban(discord.Object(id=data["user_id"]), reason="Undo -- ban reversed")
+        return f"↩️ Unbanned <@{data['user_id']}>."
+    except discord.NotFound:
+        return "❌ That user isn't currently banned."
+    except discord.Forbidden:
+        return "❌ I don't have permission to unban."
+
+async def undo_kick(guild: discord.Guild, data: dict) -> str:
+    # Kicks can't be truly undone (Discord has no "un-kick" -- they'd need a
+    # fresh invite to rejoin), so this is best-effort: generate a one-time
+    # invite, try to DM it to them, and queue their old roles to be restored
+    # automatically if/when they use it to rejoin.
+    user_id = data["user_id"]
+    pending_kick_restores[(guild.id, user_id)] = data.get("role_ids", [])
+
+    invite = None
+    for channel in guild.text_channels:
+        try:
+            invite = await channel.create_invite(max_uses=1, unique=True, reason="Undo kick -- inviting them back")
+            break
+        except Exception:
+            continue
+
+    dm_sent = False
+    if invite:
+        try:
+            user_obj = await bot.fetch_user(user_id)
+            await user_obj.send(f"You were kicked from **{guild.name}**, but a moderator undid it. Rejoin here: {invite.url}")
+            dm_sent = True
+        except Exception:
+            pass
+
+    if not invite:
+        return "❌ Kicks can't be truly undone, and I couldn't create an invite link -- you'll need to invite them back manually. Their roles will restore automatically if they rejoin."
+    note = " (DM sent to them)" if dm_sent else " (couldn't DM them -- share this yourself)"
+    return f"↩️ Kicks can't be truly undone, but here's a one-time invite{note}: {invite.url}\nTheir roles will be restored automatically if they rejoin."
+
+async def undo_jail(guild: discord.Guild, data: dict) -> str:
+    member = guild.get_member(data["user_id"])
+    if not member:
+        return "❌ That member is no longer in the server."
+    return await control_action_unjail(guild, member)
+
+async def undo_lock_channel(guild: discord.Guild, data: dict) -> str:
+    channel = guild.get_channel(data["channel_id"])
+    if not channel:
+        return "❌ That channel no longer exists."
+    return await control_action_unlock_channel(channel)
+
+async def undo_unlock_channel(guild: discord.Guild, data: dict) -> str:
+    channel = guild.get_channel(data["channel_id"])
+    if not channel:
+        return "❌ That channel no longer exists."
+    return await control_action_lock_channel(channel, "Undo -- re-locked")
+
+async def undo_resetlb(guild: discord.Guild, data: dict) -> str:
+    gid, uid = str(guild.id), str(data["user_id"])
+    message_counts.setdefault(gid, {})[uid] = data["old_count"]
+    save_data(message_counts, MESSAGES_FILE)
+    member = guild.get_member(int(uid))
+    name = member.display_name if member else f"user {uid}"
+    return f"↩️ Restored {name}'s weekly leaderboard count to **{data['old_count']}**."
+
+UNDO_HANDLERS = {
+    "purge": undo_purge,
+    "warn": undo_warn,
+    "timeout": undo_timeout,
+    "ban": undo_ban,
+    "kick": undo_kick,
+    "jail": undo_jail,
+    "lock_channel": undo_lock_channel,
+    "unlock_channel": undo_unlock_channel,
+    "resetlb": undo_resetlb,
+}
+
+@bot.command(name="undo", help="[Mods only] Reverses the last undoable moderation action on this server (purge, warn, timeout, ban, kick, jail, lock/unlock, resetlb).")
+@commands.has_permissions(manage_messages=True)
+async def undo_last_action(ctx):
+    record = last_undoable_action.get(ctx.guild.id)
+    if not record:
+        return await ctx.send("❌ Nothing to undo.")
+
+    handler = UNDO_HANDLERS.get(record["type"])
+    if not handler:
+        return await ctx.send(f"❌ The last action (`{record['type']}`) can't be undone.")
+
+    result = await handler(ctx.guild, record["data"])
+    del last_undoable_action[ctx.guild.id]
+    await ctx.send(result)
+    await send_mod_log(
+        ctx.guild, "Action Undone",
+        f"**Type:** {record['type']}\n**Originally by:** <@{record['performed_by']}>\n**Undone by:** {ctx.author.mention}\n**Result:** {result}",
+        ctx.author
+    )
 
 # --- WARNING SYSTEM COMMANDS ---
 
@@ -7281,6 +7512,8 @@ class HelpView(ui.View):
         embed.add_field(name="`?removeav @user`", value="Removes a user's custom avatar override.", inline=False)
         embed.add_field(name="`?jail @user [reason]`", value="Jails a member -- they can only see/type in the configured jail channel until `?unjail`. Needs `?setjailchannel` set up first (see the Server Setup page).", inline=False)
         embed.add_field(name="`?unjail @user`", value="Releases a jailed member.", inline=False)
+        embed.add_field(name="`?undo`", value="Reverses the last undoable moderation action on this server -- purge, warn, timeout, ban, kick, jail, lock/unlock, or `?resetlb`. Works for both `?commands` and the control channel.", inline=False)
+        embed.add_field(name="`?resetlb @user` (`?resetleaderboard`)", value="Resets a specific user's weekly leaderboard message count to zero.", inline=False)
         return embed
 
     def get_warnings_page(self, embed):
